@@ -27,7 +27,7 @@ use serde::de::DeserializeOwned;
 
 use super::host_text::host_words;
 use super::problem::{AdminProblem, AdminProblemKind};
-use crate::admin::EXPECTED_REVISION_HEADER;
+use crate::admin::{APPLY_ID_HEADER, EXPECTED_REVISION_HEADER};
 use crate::sync_client::{base_url, root_cause};
 
 /// Longer than the load order of any mod list, and short enough to hold.
@@ -237,6 +237,13 @@ impl AdminClient {
         takes: Takes,
     ) -> Result<Response, AdminProblem> {
         let request = self.limited(self.http.post(self.url(path)), takes);
+        self.send(expecting(request, revision)).await
+    }
+
+    /// Has the host apply what is staged, as the apply `id`, a UUID.
+    pub async fn apply(&self, revision: Option<&str>, id: &str) -> Result<Response, AdminProblem> {
+        let request = self.limited(self.http.post(self.url("/admin/apply")), Takes::Copying);
+        let request = request.header(APPLY_ID_HEADER, id);
         self.send(expecting(request, revision)).await
     }
 

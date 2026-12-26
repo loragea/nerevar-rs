@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { asksForUndo, changeInWords, undoneInWords } from "./undo.ts";
+import { asksForUndo, changeInWords } from "./undo.ts";
 
 const press = {
   key: "z",
@@ -45,25 +45,5 @@ test("a change is named by what was done", () => {
   assert.equal(
     changeInWords({ kind: "removal", package: "Better Bodies" }),
     "Better Bodies removed",
-  );
-});
-
-test("the co-admin is told what an undo has left alone", () => {
-  const apply = { kind: "apply" as const, at: "", gone: [] };
-  assert.equal(
-    undoneInWords(apply, [], true),
-    "The way back is ready. The players get it when you apply it.",
-  );
-  assert.equal(
-    undoneInWords(apply, ["Better Bodies"], false),
-    "Better Bodies stays as it is, since somebody else may have changed it since.",
-  );
-  assert.match(
-    undoneInWords(apply, ["A", "B"], true) ?? "",
-    /ready.*A, B stay/,
-  );
-  assert.equal(
-    undoneInWords({ kind: "removal", package: "A" }, [], true),
-    null,
   );
 });

@@ -5,12 +5,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::super::load_order::{plugin_order, renumber, Names};
+use super::super::load_order::{plugin_order, renumber};
 use super::super::server::longest_rising;
+use crate::admin::says_the_same;
 use crate::instance_data::{LoadOrder, LoadOrderEntry, PluginEntry};
 
 /// A change, as the load order before it and after it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct OrderChange {
     pub before: LoadOrder,
     pub after: LoadOrder,
@@ -29,31 +30,12 @@ impl OrderChange {
         }
     }
 
-    /// What the change did to all packages but these.
-    pub(super) fn without(&self, packages: &Names) -> Self {
-        let mut rest = self.clone();
-        let mut plugins = Names::default();
-        for order in [&mut rest.before, &mut rest.after] {
-            order.entries.retain(|entry| {
-                let stays = !packages.has(&entry.relative_dir);
-                if !stays {
-                    entry.plugins.iter().for_each(|plugin| {
-                        plugins.add(&plugin.file);
-                    });
-                }
-                stays
-            });
-        }
-        let named = [&mut rest.before, &mut rest.after];
-        let named = named.map(|order| order.content_order.as_mut());
-        for order in named
-            .into_iter()
-            .flatten()
-            .chain([&mut rest.plugins_before])
-        {
-            order.retain(|name| !plugins.has(name));
-        }
-        rest
+    /// Whether taking it back changes nothing. Then all it did was to delete packages, or
+    /// to put others in their place.
+    pub fn is_nothing(&self) -> bool {
+        let mut order = self.after.clone();
+        self.take_back(&mut order);
+        says_the_same(&order, &self.after)
     }
 
     /// Takes the change back in `order`. A package or plugin that is not there now stays away.
@@ -195,7 +177,6 @@ fn sorted(order: &LoadOrder) -> Vec<String> {
 mod tests {
     use super::super::super::load_order::LoadOrderEdit;
     use super::*;
-    use crate::admin::says_the_same;
     use crate::instance_data::PackageKind;
 
     fn entry(name: &str) -> LoadOrderEntry {
@@ -342,29 +323,6 @@ mod tests {
             let expected = expected.map(|names| names.map(str::to_string).to_vec());
             assert_eq!(now.content_order, expected, "{mine:?}, then {theirs:?}");
         }
-    }
-
-    #[test]
-    fn a_package_that_is_left_out_stays_as_somebody_else_has_it() {
-        let before = order(&["A", "B", "C"]);
-        let mut after = made(
-            &before,
-            &[moving_plugin("C.esp", None), turning("C", false)],
-        );
-        after.entries.remove(0);
-        // Another A, at the end, with its plugin first and turned off.
-        let mut now = after.clone();
-        let mut theirs = entry("A");
-        (theirs.priority, theirs.plugins[0].enabled) = (90, false);
-        now.entries.push(theirs);
-        let names = ["A.esp", "C.esp", "B.esp"];
-        now.content_order = Some(names.map(str::to_string).to_vec());
-        let change = OrderChange::new(before, after, &[]);
-        change.without(&Names::of(["a"])).take_back(&mut now);
-        assert_eq!(folders(&now), ["b", "c", "a"]);
-        assert!(now.entries[1].enabled);
-        assert!(!now.entries[2].plugins[0].enabled);
-        assert_eq!(now.content_order.unwrap(), ["A.esp", "B.esp", "C.esp"]);
     }
 
     /// It comes back as a new package, at the end and turned on.

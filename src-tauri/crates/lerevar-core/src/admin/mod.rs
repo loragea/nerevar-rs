@@ -74,7 +74,7 @@ pub use staging::{
 pub use status::{
     build_admin_status, current_revision, read_load_order, read_pending, AdminGameServerDown,
     AdminLoadOrder, AdminLoadOrderSummary, AdminManifestSummary, AdminPendingChanges,
-    AdminPendingReply, AdminStatus, EXPECTED_REVISION_HEADER,
+    AdminPendingReply, AdminStatus, APPLY_ID_HEADER, EXPECTED_REVISION_HEADER,
 };
 pub use store::{
     add_admin, admins_file_path, generate_token, list_admins, load_admins, revoke_admin,

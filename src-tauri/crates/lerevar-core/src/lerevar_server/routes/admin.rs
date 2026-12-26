@@ -60,6 +60,7 @@ use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
 use crate::admin::staging::{
     available_package_names, clear_staging, clear_unrecorded, data_package_names, load_pending,
@@ -71,7 +72,8 @@ use crate::admin::{
     admins_file_path, build_admin_status, current_revision, execute_apply,
     instance_name_for_rebuild, read_admins, read_load_order, read_pending, role_grants,
     stage_uploaded_archive, ApplyPlan, Capability, NotStaged, UploadLimits, ADMIN_APPLY_EVENT,
-    ADMIN_DOWNLOAD_PAGE_EVENT, ADMIN_REQUEST_EVENT, ADMIN_RESTART_EVENT, EXPECTED_REVISION_HEADER,
+    ADMIN_DOWNLOAD_PAGE_EVENT, ADMIN_REQUEST_EVENT, ADMIN_RESTART_EVENT, APPLY_ID_HEADER,
+    EXPECTED_REVISION_HEADER,
 };
 use crate::disk_room::{is_full, NoRoom, LOOK_EVERY};
 use crate::game_server::{self, StartError};
@@ -709,7 +711,7 @@ impl ReceivedArchive {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        let name = format!("{}.part", uuid::Uuid::new_v4());
+        let name = format!("{}.part", Uuid::new_v4());
         let path = dir.join(&name);
         // Before there is a file.
         arriving().insert(name);
@@ -1140,6 +1142,11 @@ async fn apply(
         Err((status, message)) => return error_response(status, message),
     };
 
+    let given = headers.get(APPLY_ID_HEADER).and_then(|id| id.to_str().ok());
+    let apply_id = given
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .unwrap_or_else(Uuid::new_v4)
+        .to_string();
     let instance_id = hosted.instance_id.clone();
     let instance_root = hosted.instance_root.clone();
     let data_dir = hosted.data_dir.clone();
@@ -1152,6 +1159,7 @@ async fn apply(
             &instance_name,
             &instance_root,
             &data_dir,
+            &apply_id,
         )?)
     })
     .await;
@@ -1397,7 +1405,7 @@ mod tests {
 
     impl Uploads {
         fn new() -> Self {
-            let name = format!("lerevar-uploads-{}", uuid::Uuid::new_v4());
+            let name = format!("lerevar-uploads-{}", Uuid::new_v4());
             let folder = Self(std::env::temp_dir().join(name));
             std::fs::create_dir_all(uploads_dir(&folder.0)).unwrap();
             folder

@@ -539,6 +539,7 @@ mod tests {
             revision: None,
             plugin_order: Vec::new(),
             package_checksums: Default::default(),
+            last_apply: None,
         }
     }
 

@@ -11,7 +11,7 @@ use lerevar_core::admin_client::load_order::LoadOrderEdit;
 use lerevar_core::admin_client::server::{self, EditedServer, Made, ManagedServer};
 use lerevar_core::admin_client::servers::{self, HostServer, HostServers};
 use lerevar_core::admin_client::settings;
-use lerevar_core::admin_client::undo::{ApplyAnswer, UndoAnswer, UndoHistory};
+use lerevar_core::admin_client::undo::{ApplyAnswer, UndoHistory};
 use lerevar_core::admin_client::{
     AdminAddress, AdminClient, AdminProblem, AdminUploads, ChosenArchive, FoundAddress, SavedHost,
     SavedHosts,
@@ -169,16 +169,14 @@ pub async fn undo_co_admin_change(
     address: String,
     step: String,
     upload_id: String,
-) -> Answer<UndoAnswer> {
+) -> Answer<Made> {
     let client = app.state::<SavedHosts>().client(&host_id, &address)?;
     let sink = Arc::new(TauriEventSink::new(app));
-    let answer = history
-        .undo(&client, &step, &uploads, sink, &upload_id)
-        .await;
-    explained(answer.map(|answer| UndoAnswer {
-        made: explained(answer.made),
-        ..answer
-    }))
+    explained_after(
+        history
+            .undo(&client, &step, &uploads, sink, &upload_id)
+            .await,
+    )
 }
 
 #[tauri::command]

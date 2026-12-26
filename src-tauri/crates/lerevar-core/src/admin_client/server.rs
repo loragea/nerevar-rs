@@ -75,9 +75,7 @@ impl ServerState {
             return revision.clone();
         }
         let state = serde_json::to_vec(&(&self.load_order, &self.status.pending_changes));
-        let digest = Sha256::digest(state.unwrap_or_default());
-        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        format!("{UNREVISED}{hex}")
+        format!("{UNREVISED}{}", digest(&state.unwrap_or_default()))
     }
 
     pub(super) fn order_after_apply(&self) -> LoadOrder {
@@ -222,10 +220,32 @@ pub struct ManagedServer {
     /// What this app can take back next. Only an [`UndoHistory`](super::undo::UndoHistory)
     /// fills it in.
     pub undo: Option<UndoStep>,
-    /// For that one too: the packages in the server's folder, in lowercase, each with the
-    /// checksum of its files where the host tells it.
     #[serde(skip)]
-    pub(super) on_server: HashMap<String, Option<String>>,
+    pub(super) published: Published,
+}
+
+/// Names what players get, for telling whether it is still the same.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Published {
+    /// [`AdminLoadOrder::last_apply`].
+    pub(super) by: Option<String>,
+    /// A digest. A host may also change without an apply, by hand.
+    what: String,
+}
+
+impl Published {
+    fn of(load_order: &AdminLoadOrder) -> Self {
+        let what = (&load_order.current, &load_order.package_checksums);
+        Self {
+            by: load_order.last_apply.clone(),
+            what: digest(&serde_json::to_vec(&what).unwrap_or_default()),
+        }
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -279,12 +299,6 @@ pub struct PackagePlugin {
 }
 
 impl ManagedServer {
-    /// When the mod list was made that the players get.
-    pub(super) fn served_since(&self) -> Option<String> {
-        let manifest = self.status.manifest.as_ref();
-        manifest.map(|manifest| manifest.generated_at.clone())
-    }
-
     fn of(state: ServerState) -> Result<Self, AdminProblem> {
         let seen = state.seen();
         // An address is checked where it is parsed, and may be longer.
@@ -295,20 +309,7 @@ impl ManagedServer {
             down.last_start_error = down.last_start_error.as_deref().map(host_words);
             down
         });
-        let AdminLoadOrder {
-            current,
-            package_checksums,
-            ..
-        } = &state.load_order;
-        let folders = current.entries.iter().map(|entry| &entry.relative_dir);
-        let on_server = folders
-            .map(|dir| {
-                (
-                    dir.to_ascii_lowercase(),
-                    package_checksums.get(dir).cloned(),
-                )
-            })
-            .collect();
+        let published = Published::of(&state.load_order);
         let mut state = state
             .with_clean_names()
             .map_err(|error| AdminProblem::new(AdminProblemKind::HostFailed, error))?;
@@ -347,7 +348,7 @@ impl ManagedServer {
             plugins_sorted_by_host: order.content_order.is_none(),
             changes,
             undo: None,
-            on_server,
+            published,
             status: state.status,
         })
     }
@@ -597,11 +598,17 @@ pub(super) fn is_one_segment(name: &str) -> Result<(), AdminProblem> {
 
 /// Publishes what is staged, if it is still what `seen` names.
 pub async fn apply_changes_seen(client: &AdminClient, seen: &str) -> Result<Made, AdminProblem> {
+    apply_as(client, seen, &uuid::Uuid::new_v4().to_string()).await
+}
+
+/// [`apply_changes_seen`], as the apply `id`.
+pub(super) async fn apply_as(
+    client: &AdminClient,
+    seen: &str,
+    id: &str,
+) -> Result<Made, AdminProblem> {
     let revision = still_there(client, seen).await?;
-    client
-        .post_long("/admin/apply", revision, Takes::Copying)
-        .await?
-        .into_success()?;
+    client.apply(revision, id).await?.into_success()?;
     Ok(read_server(client).await)
 }
 

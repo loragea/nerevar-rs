@@ -960,11 +960,11 @@ Three things to know:
   keeps no history. The mods that an apply deletes are gone from it, and come back when the
   app sends them again. It has them if that co-admin had synced the server on the same
   computer, and otherwise asks before it applies. Until Lerevar is closed, those old files
-  take up room there. A mod that somebody else has changed since stays as they left it, and
-  the page says so.
+  take up room there. An apply can be taken back until somebody else has applied something,
+  or has changed the mods on the host itself.
 - The page works with a host older than itself, and leaves out what that host cannot
-  do, or says so when it is asked for. Such a host cannot refuse a change that is based on an outdated state either, so
-  the app looks once more right before it sends one.
+  do, or says so when it is asked for. Such a host cannot refuse a change that is based
+  on an outdated state either, so the app looks once more right before it sends one.
 - A forgotten token is forgotten for all servers of the host.
 
 ### Using a token
@@ -1058,7 +1058,8 @@ curl -X POST -H "$A" -H 'Content-Type: application/json' \
 
 An order that says the same as the one on disk is not a change, and nothing waits for it.
 The answer to the `GET` also has `packageChecksums`, one for the files of each package that
-players get, which shows whether somebody has replaced one.
+players get, and `lastApply`, the id of the last apply. Both show whether somebody has changed
+something since. An apply can bring its id, a UUID, in an `X-Lerevar-Apply-Id` header.
 
 **Two co-admins at once.** The order is posted whole, so a second one would
 undo the first. `GET /admin/load-order` therefore also answers with a

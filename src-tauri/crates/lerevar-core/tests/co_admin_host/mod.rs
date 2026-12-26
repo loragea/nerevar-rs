@@ -163,7 +163,7 @@ impl CoAdminHost {
                 .unwrap();
             let status = reply.status();
             let mut answer: serde_json::Value = reply.json().await.unwrap();
-            for field in ["revision", "pluginOrder"] {
+            for field in ["revision", "pluginOrder", "packageChecksums", "lastApply"] {
                 answer.as_object_mut().unwrap().remove(field);
             }
             (status, axum::Json(answer)).into_response()

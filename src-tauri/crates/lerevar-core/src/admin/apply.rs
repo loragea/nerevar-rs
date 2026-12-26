@@ -10,13 +10,13 @@
 //! list once at start, so after an apply a running server is still enforcing
 //! the old list; the caller logs that and `GET /admin/status` reports it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::disk_room::size_text;
 use crate::disk_space::free_bytes;
 use crate::instance_data::{
-    build_manifest, package_abs_path, save_load_order, scan_and_merge_load_order,
-    validate_package_dir_name, LerevarManifest,
+    build_manifest, lerevar_dir, package_abs_path, replace_file, save_load_order,
+    scan_and_merge_load_order, validate_package_dir_name, LerevarManifest,
 };
 
 use super::staging::{
@@ -136,11 +136,14 @@ pub struct ApplyOutcome {
 /// Staging is cleared only after the manifest is built: a rebuild that fails
 /// leaves the change set intact so the admin can look, fix and re-apply,
 /// rather than losing an upload to a bad load order.
+///
+/// `apply_id` is kept as [`last_apply`] once all the rest has gone well.
 pub fn execute_apply(
     instance_id: &str,
     instance_name: &str,
     instance_root: &Path,
     data_dir: &Path,
+    apply_id: &str,
 ) -> Result<ApplyOutcome, String> {
     let pending = load_pending(data_dir)?;
     let plan = plan_apply(&data_package_names(data_dir)?, &pending)?;
@@ -206,9 +209,21 @@ pub fn execute_apply(
         &mut None,
     )?;
 
+    replace_file(&last_apply_path(data_dir), apply_id.as_bytes())
+        .map_err(|error| format!("Failed to note the apply: {error}"))?;
     clear_staging(data_dir)?;
 
     Ok(ApplyOutcome { plan, manifest })
+}
+
+fn last_apply_path(data_dir: &Path) -> PathBuf {
+    lerevar_dir(data_dir).join("last-apply")
+}
+
+/// The id of the last apply. An app that keeps the id of its own can tell by it whether
+/// somebody else has applied something since.
+pub(super) fn last_apply(data_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(last_apply_path(data_dir)).ok()
 }
 
 /// Refuses an apply that could not write its files at the end, unless what it deletes
@@ -380,7 +395,7 @@ mod tests {
         pending.upsert_staged(staged("Without files"));
         crate::admin::staging::save_pending(&data_dir, &pending).unwrap();
 
-        let error = match execute_apply("id", "name", &data_dir, &data_dir) {
+        let error = match execute_apply("id", "name", &data_dir, &data_dir, "an id") {
             Ok(_) => panic!("there is nothing to install"),
             Err(error) => error,
         };
@@ -428,7 +443,7 @@ mod tests {
         pending.upsert_staged(staged("Bundled"));
         crate::admin::staging::save_pending(&data_dir, &pending).unwrap();
 
-        let error = match execute_apply("id", "name", &data_dir, &data_dir) {
+        let error = match execute_apply("id", "name", &data_dir, &data_dir, "an id") {
             Ok(_) => panic!("apply must refuse official game data"),
             Err(error) => error,
         };

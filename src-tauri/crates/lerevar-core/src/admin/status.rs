@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::admin::apply::last_apply;
 use crate::admin::staging::{
     data_package_names, load_pending, staging_revision, PendingChanges, StagedPackage,
 };
@@ -131,10 +132,13 @@ pub struct AdminLoadOrder {
     #[serde(default)]
     pub plugin_order: Vec<String>,
     /// One checksum over all files of each package that the served manifest gives players,
-    /// by its folder. So an app can tell whether a package is still the one it knows. Empty
-    /// from a host older than the field.
+    /// by its folder. Empty from a host older than the field.
     #[serde(default)]
     pub package_checksums: BTreeMap<String, String>,
+    /// The id of the last apply, which its request gave in [`APPLY_ID_HEADER`]. `None` before
+    /// the first one, and from a host older than the field.
+    #[serde(default)]
+    pub last_apply: Option<String>,
 }
 
 /// The body every staging write answers with: the whole pending set as
@@ -154,6 +158,10 @@ pub struct AdminPendingReply {
 /// without the header is taken as it comes.
 pub const EXPECTED_REVISION_HEADER: &str = "X-Lerevar-Expected-Revision";
 
+/// Request header with a UUID for the apply that is asked for. The host makes one up for a
+/// request without it.
+pub const APPLY_ID_HEADER: &str = "X-Lerevar-Apply-Id";
+
 /// The revision `data_dir` is at.
 pub fn current_revision(data_dir: &Path) -> Result<String, String> {
     staging_revision(&load_load_order(data_dir)?, &load_pending(data_dir)?)
@@ -161,6 +169,9 @@ pub fn current_revision(data_dir: &Path) -> Result<String, String> {
 
 /// Reads what `GET /admin/load-order` serves.
 pub fn read_load_order(data_dir: &Path) -> Result<AdminLoadOrder, String> {
+    // An apply that is under way writes it after all the rest. So it is read before that, and
+    // never named beside what was there before it.
+    let last_apply = last_apply(data_dir);
     let current = load_load_order(data_dir)?;
     let pending = load_pending(data_dir)?;
     let revision = staging_revision(&current, &pending)?;
@@ -176,6 +187,7 @@ pub fn read_load_order(data_dir: &Path) -> Result<AdminLoadOrder, String> {
         package_checksums: packages
             .map(|package| (package.relative_dir, package.tree_checksum))
             .collect(),
+        last_apply,
     })
 }
 

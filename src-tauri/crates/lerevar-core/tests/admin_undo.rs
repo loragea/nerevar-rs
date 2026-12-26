@@ -8,14 +8,15 @@ use std::sync::Arc;
 
 use co_admin_host::{write, zip, CoAdminHost};
 use lerevar_core::admin::{
-    clear_staging, execute_apply, load_pending, save_pending, staged_package_dir,
+    clear_staging, execute_apply, load_pending, read_load_order, save_pending, staged_package_dir,
+    APPLY_ID_HEADER,
 };
 use lerevar_core::admin_client::load_order::LoadOrderEdit;
-use lerevar_core::admin_client::server::{read_server, ManagedServer};
-use lerevar_core::admin_client::undo::{ApplyAnswer, UndoAnswer, UndoHistory, UndoableChange};
+use lerevar_core::admin_client::server::{read_server, Made, ManagedServer};
+use lerevar_core::admin_client::undo::{ApplyAnswer, UndoHistory, UndoableChange};
 use lerevar_core::admin_client::{AdminClient, AdminProblem, AdminProblemKind, AdminUploads};
 use lerevar_core::data::{InstanceConfig, LerevarConfig};
-use lerevar_core::instance_data::{load_load_order, LoadOrder};
+use lerevar_core::instance_data::{build_manifest, load_load_order, LoadOrder};
 use lerevar_core::reporter::{CollectingEventSink, NullEventSink};
 use lerevar_core::runtime::TrustedRuntimeRepos;
 use lerevar_core::sync_client::{sync_if_needed, SyncCoordinator};
@@ -126,23 +127,20 @@ impl<'a> App<'a> {
         answer.made.unwrap().unwrap()
     }
 
-    async fn undo_step(&self, id: &str) -> Result<UndoAnswer, AdminProblem> {
+    async fn undo_step(&self, id: &str) -> Result<Made, AdminProblem> {
         let sink = Arc::new(NullEventSink);
         self.history
             .undo(&self.client, id, &self.uploads, sink, "undo")
             .await
     }
 
-    async fn try_undo(&self) -> Result<UndoAnswer, AdminProblem> {
+    async fn try_undo(&self) -> Result<Made, AdminProblem> {
         let step = self.look().await.undo.expect("something to take back");
         self.undo_step(&step.id).await
     }
 
-    /// Takes the last change back, and expects that none of it is left alone.
     async fn undo(&self) -> ManagedServer {
-        let answer = self.try_undo().await.unwrap();
-        assert_eq!(answer.stay, Vec::<String>::new());
-        answer.made.unwrap()
+        self.try_undo().await.unwrap().unwrap()
     }
 
     /// Where the old files are put aside.
@@ -198,7 +196,14 @@ fn names(server: &ManagedServer) -> Vec<&str> {
 /// Somebody else applies what waits.
 fn applied_by_bo(host: &CoAdminHost) {
     let root = host.data_dir.parent().unwrap();
-    execute_apply("co-admin-instance", "Friday Server", root, &host.data_dir).unwrap();
+    execute_apply(
+        "co-admin-instance",
+        "Friday Server",
+        root,
+        &host.data_dir,
+        "bo's",
+    )
+    .unwrap();
 }
 
 const BOS: &[u8] = b"bo's own version";
@@ -518,61 +523,161 @@ async fn an_apply_without_an_answer_can_be_taken_back() {
     assert_eq!(names(&app.undo().await), ["ModA", "ModB", "ModC"]);
 }
 
-/// They were the last to decide about it, and see nothing of what an undo here does.
+/// From then on it is theirs, and an undo here could take some of it back.
 #[tokio::test]
-async fn what_somebody_else_has_applied_since_is_left_alone() {
+async fn an_apply_cannot_be_taken_back_once_somebody_else_has_applied_something() {
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    app.sync().await;
+    app.upload("Off", &["Off/off.esp"]).await;
+    app.turn_off("Off").await;
+    app.upload("ModB", &["ModB/b.esp", "ModB/extra.esp"]).await;
+    let step = app.apply().await.undo.unwrap();
+    // The host tells nothing of the files of a package that is off.
+    uploaded_by_bo(&host, "Off");
+    applied_by_bo(&host);
+    let problem = app.undo_step(&step.id).await.unwrap_err();
+    assert!(problem.message.contains("any more"), "{problem}");
+    assert_eq!(app.look().await.undo, None);
+    assert!(load_pending(&host.data_dir).unwrap().is_empty());
+
+    // Nor after the next one of one's own, which can be.
+    uploaded_by_bo(&host, "ModB");
+    applied_by_bo(&host);
+    app.sync().await;
+    app.upload("ModB", &["ModB/mine.esp"]).await;
+    app.apply().await;
+    assert_eq!(app.undo().await.undo, None);
+    app.sync().await;
+    app.apply().await;
+    let theirs = host.data_dir.join("ModB/textures/a.dds");
+    assert_eq!(std::fs::read(theirs).unwrap(), BOS);
+}
+
+/// The host makes the list for the players again whenever it starts.
+#[tokio::test]
+async fn an_apply_can_be_taken_back_until_the_mods_are_changed_on_the_host_itself() {
     let host = CoAdminHost::start(THREE).await;
     let app = App::of(&host);
     app.sync().await;
     app.remove("ModA").await;
-    app.upload("ModB", &["ModB/b.esp", "ModB/extra.esp"]).await;
-    app.upload("Mine", &["Mine/mine.esp"]).await;
-    app.upload("Theirs", &["Theirs/theirs.esp"]).await;
+    let step = app.apply().await.undo;
+    let make_list = || {
+        let root = host.data_dir.parent().unwrap();
+        let order = load_load_order(&host.data_dir).unwrap();
+        let (id, name) = ("co-admin-instance", "Friday Server");
+        build_manifest(id, name, root, &host.data_dir, &order, &mut None).unwrap();
+    };
+    make_list();
+    assert_eq!(app.look().await.undo, step);
     app.turn_off("ModC").await;
-    app.apply().await;
-
-    for package in ["ModA", "ModB", "Theirs"] {
-        uploaded_by_bo(&host, package);
-    }
-    applied_by_bo(&host);
-    let answer = app.try_undo().await.unwrap();
-    assert_eq!(answer.stay, ["ModA", "ModB", "Theirs"]);
-    let page = answer.made.unwrap();
-    assert_eq!(page.changes.removed, ["Mine"]);
-    assert_eq!(page.changes.enabled, ["ModC"]);
-    assert!(page.changes.added.is_empty() && page.changes.replaced.is_empty());
-    app.sync().await;
-    app.apply().await;
-    for package in ["ModA", "ModB", "Theirs"] {
-        let theirs = host.data_dir.join(package).join("textures/a.dds");
-        assert_eq!(std::fs::read(theirs).unwrap(), BOS, "{package}");
-    }
+    write(&host.data_dir.join("ModB/by-hand.esp"), BOS);
+    make_list();
+    let page = app.undo().await;
+    assert_eq!(page.changes.disabled, Vec::<String>::new());
+    assert_eq!(page.undo, None);
 }
 
-/// The host tells no checksum of what is off. Then it counts who has applied something.
+/// It is still there to be taken for that of whoever comes next.
 #[tokio::test]
-async fn a_package_that_is_off_is_taken_back_unless_somebody_else_has_applied_something() {
+async fn an_apply_that_failed_is_not_taken_for_somebody_elses() {
+    let host = CoAdminHost::start(THREE).await;
+    let fails = |path: &str| (path == "/admin/apply").then_some((false, 500));
+    let app = App::at(&host, &in_front_of(&host, fails).await);
+    app.sync().await;
+    app.upload("ModB", &["ModB/b.esp", "ModB/mine.esp"]).await;
+    let problem = app.try_apply(&[]).await.unwrap_err();
+    assert_eq!(problem.kind, AdminProblemKind::HostFailed);
+    uploaded_by_bo(&host, "ModB");
+    app.look().await;
+    applied_by_bo(&host);
+    assert_eq!(app.look().await.undo, None);
+}
+
+/// By then the host has changed what players get, without an apply that it could name.
+#[tokio::test]
+async fn an_apply_that_failed_at_its_end_leaves_the_one_before_it() {
     let host = CoAdminHost::start(THREE).await;
     let app = App::of(&host);
     app.sync().await;
-    app.upload("New", &["New/new.esp"]).await;
-    app.turn_off("New").await;
-    app.apply().await;
+    app.remove("ModA").await;
+    let before = app.apply().await.undo;
     app.turn_off("ModC").await;
+    let last_apply = host.data_dir.join(".lerevar/last-apply");
+    let can_be_noted = |yes: bool| {
+        let mut permissions = std::fs::metadata(&last_apply).unwrap().permissions();
+        permissions.set_readonly(!yes);
+        std::fs::set_permissions(&last_apply, permissions).unwrap();
+    };
+    can_be_noted(false);
+    let problem = app.try_apply(&[]).await.unwrap_err();
+    assert_eq!(problem.kind, AdminProblemKind::HostFailed);
+    app.look().await;
+    can_be_noted(true);
+    assert_eq!(app.apply().await.undo, before);
+    assert_eq!(names(&app.undo().await), ["ModA", "ModB", "ModC"]);
+}
+
+#[tokio::test]
+async fn what_was_there_before_a_loss_that_was_agreed_to_comes_back() {
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    app.sync().await;
+    let old = files(&host.data_dir.join("ModA"));
+    let replace = |file: &'static str| {
+        let app = &app;
+        async move { app.upload("ModA", &[file]).await }
+    };
+    replace("ModA/two.esp").await;
+    app.apply().await;
+    // The player has not synced, so that this computer knows only the first.
+    replace("ModA/three.esp").await;
+    let answer = app.try_apply(&["ModA"]).await.unwrap();
+    assert_eq!(answer.gone, ["ModA"]);
+    let page = answer.made.unwrap().unwrap();
+    assert_eq!(names(&page), ["ModA", "ModB", "ModC"]);
+    app.undo().await;
+    app.try_apply(&["ModA"])
+        .await
+        .unwrap()
+        .made
+        .unwrap()
+        .unwrap();
+    assert_eq!(files(&host.data_dir.join("ModA")), old);
+}
+
+#[tokio::test]
+async fn an_upload_over_what_came_back_does_not_lose_it() {
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    app.sync().await;
+    app.remove("ModA").await;
+    app.remove("ModB").await;
     app.apply().await;
     app.undo().await;
+    app.upload("ModA", &["ModA/another.esp"]).await;
     let page = app.undo().await;
-    assert_eq!(page.changes.removed, ["New"]);
+    assert_eq!(names(&page), ["ModB", "ModC"]);
+    assert_eq!(names(&app.undo().await), ["ModA", "ModB", "ModC"]);
+}
 
-    let seen = page.seen;
-    let discarded = app.history.discard(&app.client, &seen).await;
-    discarded.unwrap().unwrap();
-    app.undo().await;
-    uploaded_by_bo(&host, "ModA");
-    applied_by_bo(&host);
-    let answer = app.try_undo().await.unwrap();
-    assert_eq!(answer.stay, ["New"]);
-    assert_eq!(answer.made.unwrap().changes.removed, Vec::<String>::new());
+/// One request without an id, and one with what is none.
+#[tokio::test]
+async fn an_apply_gets_an_id_if_it_brings_none() {
+    let host = CoAdminHost::start(THREE).await;
+    let http = reqwest::Client::new();
+    let mut ids = Vec::new();
+    for given in [None, Some("../not-an-id")] {
+        let mut request = http.post(format!("{}/admin/apply", host.address));
+        if let Some(given) = given {
+            request = request.header(APPLY_ID_HEADER, given);
+        }
+        let reply = request.bearer_auth(&host.token).send().await.unwrap();
+        assert!(reply.status().is_success());
+        ids.push(read_load_order(&host.data_dir).unwrap().last_apply.unwrap());
+    }
+    assert!(ids.iter().all(|id| uuid::Uuid::parse_str(id).is_ok()));
+    assert_ne!(ids[0], ids[1]);
 }
 
 /// Its size alone does not say that it is what the host has.

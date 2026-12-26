@@ -149,7 +149,7 @@ token, and does the rest in the app. It takes no Morrowind on their computer:
 2. Look at the address the token will be sent to, paste the token and press **Save and open**. Lerevar remembers it on this computer.
 3. Upload mod archives (`.zip`, `.7z`, `.rar` or `.tar.gz`), turn packages and plugins on and off, move them, or remove them. All of this waits on the host, and players notice nothing yet. The page lists what would change.
 4. **Apply for all players**, or throw the changes away. Players get the new mods at their next sync.
-   **Undo**, or Ctrl+Z, takes back your last change, and the one before it, for as long as Lerevar stays open. That goes for what is applied too: the way back is listed as a change of its own, for you to apply. A mod that was removed or replaced comes back only if you had it from a sync of that server, and Lerevar asks before it applies something that cannot come back. What other co-admins have changed since stays as they left it.
+   **Undo**, or Ctrl+Z, takes back your last change, and the one before it, for as long as Lerevar stays open. That goes for what is applied too: the way back is listed as a change of its own, for you to apply. A mod that was removed or replaced comes back only if you had it from a sync of that server, and Lerevar asks before it applies something that cannot come back. Once somebody else has applied something, yours can no longer be taken back.
 5. **Restart the game server** when the players are ready for it, since it throws everyone out. Until then it runs with the old mod list.
 
 On a Linux host whose owner allows it, co-admins also choose **scripts** for the
