@@ -124,7 +124,7 @@ fn synced_manifest(data_dir: &Path) -> Option<LerevarManifest> {
 
 /// A file itself, not a link to one somewhere else. Whether a folder above it is
 /// such a link shows only in where the file really is.
-pub(crate) fn is_file_of_size(path: &Path, size: u64) -> bool {
+fn is_file_of_size(path: &Path, size: u64) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|found| found.is_file() && found.len() == size)
 }
 

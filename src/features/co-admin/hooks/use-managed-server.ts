@@ -5,6 +5,7 @@ import {
   type Made,
   type ServerPlace,
 } from "@/features/co-admin/lib/co-admin-api";
+import { undoneInWords } from "@/features/co-admin/lib/undo";
 import type { AdminProblem, LoadOrderEdit, ManagedServer } from "@/types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -52,6 +53,7 @@ export function useManagedServer({ hostId, address }: ServerPlace) {
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const waiting = useRef(0);
   const readAt = useRef(0);
+  const failedEdits = useRef(0);
 
   const inTurn = useCallback(<T>(task: () => Promise<T>): Promise<T> => {
     waiting.current += 1;
@@ -148,19 +150,19 @@ export function useManagedServer({ hostId, address }: ServerPlace) {
    * names the sending of old files.
    */
   const undo = useCallback(
-    (uploadId: string) =>
+    (uploadId: string) => {
+      const failed = failedEdits.current;
       run("undo", async () => {
         const step = known.current?.undo;
-        if (!step) return null;
-        const made = await coAdminApi.undo(place, step.id, uploadId);
-        if (step.change.kind === "apply") {
-          toast.success(
-            "The way back is ready. The players get it when you apply it.",
-            { duration: READABLE_FOR_MS },
-          );
-        }
+        // Without the edit that it was meant for, it would take back the one before.
+        if (!step || failedEdits.current !== failed) return null;
+        const { made, stay } = await coAdminApi.undo(place, step.id, uploadId);
+        const waits = !("Ok" in made) || made.Ok.status.pendingChanges !== null;
+        const undone = undoneInWords(step.change, stay, waits);
+        if (undone) toast.success(undone, { duration: READABLE_FOR_MS });
         return made;
-      }),
+      });
+    },
     [place, run],
   );
 
@@ -201,6 +203,7 @@ export function useManagedServer({ hostId, address }: ServerPlace) {
             );
           }
         } catch (error) {
+          failedEdits.current += 1;
           await failed(error);
         } finally {
           setEditing((count) => count - 1);

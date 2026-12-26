@@ -21,6 +21,7 @@ import type {
   AdminServerSettings,
   AdminServerSettingsChange,
   StagedPackage,
+  UndoAnswer,
 } from "@/types";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -91,17 +92,17 @@ export const coAdminApi = {
    * Applies nothing yet if that deletes mods which this computer cannot bring back, unless
    * the co-admin has agreed to it.
    */
-  apply: (place: ServerPlace, seen: string, althoughGone: boolean) =>
+  apply: (place: ServerPlace, seen: string, agreed: string[]) =>
     invoke<ApplyAnswer>("apply_co_admin_changes", {
       ...place,
       seen,
-      althoughGone,
+      agreed,
     }),
   discard: (place: ServerPlace, seen: string) =>
     invoke<Made>("discard_co_admin_changes", { ...place, seen }),
   /** Old files that have to be sent for it are an upload with `uploadId`. */
   undo: (place: ServerPlace, step: string, uploadId: string) =>
-    invoke<Made>("undo_co_admin_change", { ...place, step, uploadId }),
+    invoke<UndoAnswer>("undo_co_admin_change", { ...place, step, uploadId }),
   restart: (place: ServerPlace) =>
     invoke<Made>("restart_co_admin_game_server", place),
   setDownloadPage: (place: ServerPlace, page: string) =>

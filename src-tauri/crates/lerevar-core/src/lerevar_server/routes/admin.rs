@@ -909,6 +909,17 @@ async fn keep_package(
     let (data_dir, target) = (hosted.data_dir.clone(), name.clone());
     let kept = blocking(move || -> Result<bool, AdminError> {
         let mut pending = load_pending(&data_dir)?;
+        let is_there = |name: &String| data_dir.join(name).is_dir();
+        let mut marked = pending.removals.iter();
+        if marked.any(|name| name.eq_ignore_ascii_case(&target) && !is_there(name)) {
+            return Err(AdminError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "An apply that stopped halfway has already deleted {target}. Apply again to \
+                     finish it."
+                ),
+            ));
+        }
         let was_marked = pending.unmark_removal(&target);
         if was_marked {
             save_pending(&data_dir, &pending)?;

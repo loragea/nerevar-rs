@@ -5,18 +5,57 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::super::load_order::renumber;
+use super::super::load_order::{plugin_order, renumber, Names};
 use super::super::server::longest_rising;
 use crate::instance_data::{LoadOrder, LoadOrderEntry, PluginEntry};
 
 /// A change, as the load order before it and after it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct OrderChange {
     pub before: LoadOrder,
     pub after: LoadOrder,
+    /// The plugins as the game loaded them before.
+    plugins_before: Vec<String>,
 }
 
 impl OrderChange {
+    /// `host_order` is that of [`plugin_order`], from before the change.
+    pub fn new(before: LoadOrder, after: LoadOrder, host_order: &[String]) -> Self {
+        let named = before.content_order.clone();
+        Self {
+            plugins_before: named.unwrap_or_else(|| plugin_order(&before, host_order)),
+            before,
+            after,
+        }
+    }
+
+    /// What the change did to all packages but these.
+    pub(super) fn without(&self, packages: &Names) -> Self {
+        let mut rest = self.clone();
+        let mut plugins = Names::default();
+        for order in [&mut rest.before, &mut rest.after] {
+            order.entries.retain(|entry| {
+                let stays = !packages.has(&entry.relative_dir);
+                if !stays {
+                    entry.plugins.iter().for_each(|plugin| {
+                        plugins.add(&plugin.file);
+                    });
+                }
+                stays
+            });
+        }
+        let named = [&mut rest.before, &mut rest.after];
+        let named = named.map(|order| order.content_order.as_mut());
+        for order in named
+            .into_iter()
+            .flatten()
+            .chain([&mut rest.plugins_before])
+        {
+            order.retain(|name| !plugins.has(name));
+        }
+        rest
+    }
+
     /// Takes the change back in `order`. A package or plugin that is not there now stays away.
     pub fn take_back(&self, order: &mut LoadOrder) {
         let (before, after) = (by_folder(&self.before), by_folder(&self.after));
@@ -41,13 +80,16 @@ impl OrderChange {
         renumber(&mut order.entries);
 
         let (before, after) = (&self.before.content_order, &self.after.content_order);
-        match (before, after, &mut order.content_order) {
-            _ if before == after => {}
-            (Some(before), Some(after), Some(now)) if now != after => {
-                places_back(now, before, after);
-            }
-            _ => order.content_order.clone_from(before),
+        if before == after {
+            return;
         }
+        if order.content_order == *after {
+            order.content_order.clone_from(before);
+        } else if let (Some(after), Some(now)) = (after, &mut order.content_order) {
+            places_back(now, &self.plugins_before, after);
+        }
+        // Otherwise somebody has left the order to the host since, or has made one after this
+        // change had left it to the host.
     }
 }
 
@@ -238,8 +280,7 @@ mod tests {
             let after = made(before, &edits);
             assert!(!says_the_same(before, &after), "{edits:?}");
             let (mut now, expected) = (after.clone(), before);
-            let before = before.clone();
-            OrderChange { before, after }.take_back(&mut now);
+            OrderChange::new(before.clone(), after, &[]).take_back(&mut now);
             assert!(says_the_same(&now, expected), "{edits:?}: {now:?}");
         }
     }
@@ -258,15 +299,72 @@ mod tests {
             priority: 90,
             ..entry("New")
         });
-        OrderChange {
-            before,
-            after: mine,
-        }
-        .take_back(&mut now);
+        OrderChange::new(before, mine, &[]).take_back(&mut now);
         assert_eq!(folders(&now), ["a", "d", "b", "c", "new"]);
         let on: Vec<bool> = now.entries.iter().map(|entry| entry.enabled).collect();
         assert_eq!(on, [true, true, true, false, true]);
         assert_eq!(now.content_order.unwrap()[0], "C.esp");
+    }
+
+    #[test]
+    fn the_plugin_order_of_somebody_else_stays() {
+        let sorted = ["A.esp", "B.esp", "C.esp", "D.esp"].map(str::to_string);
+        let by_host = order(&["A", "B", "C", "D"]);
+        let by_hand = LoadOrder {
+            content_order: Some(sorted.to_vec()),
+            ..by_host.clone()
+        };
+        let sort = || LoadOrderEdit::SortPluginsOnHost;
+        for (before, mine, theirs, expected) in [
+            (
+                &by_host,
+                moving_plugin("C.esp", None),
+                moving_plugin("D.esp", None),
+                Some(["D.esp", "A.esp", "B.esp", "C.esp"]),
+            ),
+            (&by_host, moving_plugin("C.esp", None), sort(), None),
+            (&by_hand, moving_plugin("C.esp", None), sort(), None),
+            (
+                &by_hand,
+                sort(),
+                moving_plugin("D.esp", None),
+                Some(["D.esp", "A.esp", "B.esp", "C.esp"]),
+            ),
+        ] {
+            let made = |from: &LoadOrder, edit: &LoadOrderEdit| {
+                let mut order = from.clone();
+                edit.make(&mut order, &sorted).unwrap();
+                order
+            };
+            let after = made(before, &mine);
+            let mut now = made(&after, &theirs);
+            OrderChange::new(before.clone(), after, &sorted).take_back(&mut now);
+            let expected = expected.map(|names| names.map(str::to_string).to_vec());
+            assert_eq!(now.content_order, expected, "{mine:?}, then {theirs:?}");
+        }
+    }
+
+    #[test]
+    fn a_package_that_is_left_out_stays_as_somebody_else_has_it() {
+        let before = order(&["A", "B", "C"]);
+        let mut after = made(
+            &before,
+            &[moving_plugin("C.esp", None), turning("C", false)],
+        );
+        after.entries.remove(0);
+        // Another A, at the end, with its plugin first and turned off.
+        let mut now = after.clone();
+        let mut theirs = entry("A");
+        (theirs.priority, theirs.plugins[0].enabled) = (90, false);
+        now.entries.push(theirs);
+        let names = ["A.esp", "C.esp", "B.esp"];
+        now.content_order = Some(names.map(str::to_string).to_vec());
+        let change = OrderChange::new(before, after, &[]);
+        change.without(&Names::of(["a"])).take_back(&mut now);
+        assert_eq!(folders(&now), ["b", "c", "a"]);
+        assert!(now.entries[1].enabled);
+        assert!(!now.entries[2].plugins[0].enabled);
+        assert_eq!(now.content_order.unwrap(), ["A.esp", "B.esp", "C.esp"]);
     }
 
     /// It comes back as a new package, at the end and turned on.
@@ -284,7 +382,7 @@ mod tests {
             ..entry("B")
         });
         let expected = before.clone();
-        OrderChange { before, after }.take_back(&mut now);
+        OrderChange::new(before, after, &[]).take_back(&mut now);
         assert!(says_the_same(&now, &expected), "{now:?}");
     }
 }

@@ -116,5 +116,6 @@ export * from "./JoinedServer";
 export * from "./OwnMods";
 export * from "./PublishedMods";
 export * from "./UndoableChange";
+export * from "./UndoAnswer";
 export * from "./UndoStep";
 export * from "./UnreadableConfig";

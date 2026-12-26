@@ -118,10 +118,15 @@ fn check_size(
         current,
         pending,
         plugin_order,
+        package_checksums,
         ..
     } = load_order;
     let staged = changes.map_or(&[][..], |changes| &changes.staged);
-    let mut packages = vec![staged.len(), changes.map_or(0, |c| c.removals.len())];
+    let mut packages = vec![
+        staged.len(),
+        changes.map_or(0, |c| c.removals.len()),
+        package_checksums.len(),
+    ];
     let mut plugins = vec![
         plugin_order.len(),
         staged.iter().map(|package| package.plugins.len()).sum(),
@@ -217,6 +222,10 @@ pub struct ManagedServer {
     /// What this app can take back next. Only an [`UndoHistory`](super::undo::UndoHistory)
     /// fills it in.
     pub undo: Option<UndoStep>,
+    /// For that one too: the packages in the server's folder, in lowercase, each with the
+    /// checksum of its files where the host tells it.
+    #[serde(skip)]
+    pub(super) on_server: HashMap<String, Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -270,6 +279,12 @@ pub struct PackagePlugin {
 }
 
 impl ManagedServer {
+    /// When the mod list was made that the players get.
+    pub(super) fn served_since(&self) -> Option<String> {
+        let manifest = self.status.manifest.as_ref();
+        manifest.map(|manifest| manifest.generated_at.clone())
+    }
+
     fn of(state: ServerState) -> Result<Self, AdminProblem> {
         let seen = state.seen();
         // An address is checked where it is parsed, and may be longer.
@@ -280,6 +295,20 @@ impl ManagedServer {
             down.last_start_error = down.last_start_error.as_deref().map(host_words);
             down
         });
+        let AdminLoadOrder {
+            current,
+            package_checksums,
+            ..
+        } = &state.load_order;
+        let folders = current.entries.iter().map(|entry| &entry.relative_dir);
+        let on_server = folders
+            .map(|dir| {
+                (
+                    dir.to_ascii_lowercase(),
+                    package_checksums.get(dir).cloned(),
+                )
+            })
+            .collect();
         let mut state = state
             .with_clean_names()
             .map_err(|error| AdminProblem::new(AdminProblemKind::HostFailed, error))?;
@@ -318,6 +347,7 @@ impl ManagedServer {
             plugins_sorted_by_host: order.content_order.is_none(),
             changes,
             undo: None,
+            on_server,
             status: state.status,
         })
     }
@@ -478,10 +508,9 @@ pub(super) async fn edit_telling(
     })
     .await?;
     let changed_by_others = staged.before.seen() != seen;
-    let change = OrderChange {
-        before: staged.before.order_after_apply(),
-        after: staged.order.clone(),
-    };
+    let before = staged.before.order_after_apply();
+    let host_order = &staged.before.load_order.plugin_order;
+    let change = OrderChange::new(before, staged.order.clone(), host_order);
     let reply: AdminPendingReply = staged.reply.parse()?;
     let after = staged.before.after_staging(staged.order, reply);
     check_size(&after.load_order, after.status.pending_changes.as_ref())?;
@@ -545,7 +574,8 @@ pub(super) async fn remove_telling(
                 let before = state.order_after_apply();
                 let mut after = before.clone();
                 after.entries.retain(is_another);
-                return Ok(OrderChange { before, after });
+                let host_order = &state.load_order.plugin_order;
+                return Ok(OrderChange::new(before, after, host_order));
             }
             Err(problem) if problem.kind == AdminProblemKind::Changed => continue,
             Err(problem) => return Err(problem),

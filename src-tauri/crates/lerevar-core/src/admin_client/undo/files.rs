@@ -1,8 +1,8 @@
 //! The files of mods that an apply deletes at the host, put aside on the co-admin's own
 //! computer so that they can be sent back.
 //!
-//! They come from the servers the co-admin has joined, which are on this computer as a
-//! player has them. Right after an apply most co-admins sync and try the game, and that
+//! They come from the server as the co-admin has joined it, which is on this computer as a
+//! player has it. Right after an apply most co-admins sync and try the game, and that
 //! takes the old files away. So they are put aside before it, as hard links: that takes no
 //! room for as long as the server's own folder has them too, and nobody writes into a synced
 //! file (`sync_client/shared_files.rs`).
@@ -12,32 +12,17 @@ use std::sync::atomic::AtomicBool;
 
 use crate::admin::validate_staged_package_name;
 use crate::data::{InstanceConfig, LerevarConfig};
+use crate::instance_data::checksum::hash_package_directory;
 use crate::instance_data::{
     lerevar_dir, package_abs_path, resolve_package_data_dir, ManifestPackage,
 };
+use crate::lerevar_server::MAX_PACKAGE_UPLOAD_BYTES;
 use crate::sync_client::fetch_full_manifest;
-use crate::sync_client::shared_files::{is_file_of_size, take_from_other_servers};
+use crate::sync_client::shared_files::take_from_other_servers;
 
 /// Beside the server's packages, so that both are on one disk.
 fn folder_in(data_dir: &Path) -> PathBuf {
     lerevar_dir(data_dir).join("undo")
-}
-
-/// What this computer has of a server's mods.
-pub struct OwnCopies {
-    /// The server itself, as it was joined.
-    joined: InstanceConfig,
-    /// The folders of every joined server, this one's first. Servers of one group mostly
-    /// have the same mods.
-    folders: Vec<PathBuf>,
-}
-
-impl OwnCopies {
-    pub fn of(joined: InstanceConfig, config: &LerevarConfig) -> Self {
-        let mut folders = vec![resolve_package_data_dir(&joined)];
-        folders.extend(crate::sync_client::other_joined_servers(config, &joined.id));
-        Self { joined, folders }
-    }
 }
 
 /// Packages as the host had them. The files go when this is dropped.
@@ -64,10 +49,10 @@ fn delete(folder: &Path) {
     }
 }
 
-/// Puts aside those of the `packages` that this computer has just as the host has them now.
-/// Whatever stands in the way only means that they are not there.
-pub async fn keep(packages: &[String], copies: &OwnCopies) -> Kept {
-    let joined = &copies.joined;
+/// Puts aside those of the `packages` that this computer has just as the host has them now,
+/// in the folder of the server as it was `joined`. Whatever stands in the way only means that
+/// they are not there.
+pub async fn keep(packages: &[String], joined: &InstanceConfig) -> Kept {
     let (Some(host), Some(port)) = (&joined.remote_host, joined.remote_sync_port) else {
         return Kept::default();
     };
@@ -79,34 +64,39 @@ pub async fn keep(packages: &[String], copies: &OwnCopies) -> Kept {
             return Kept::default();
         }
     };
+    let size = |package: &ManifestPackage| {
+        let sizes = package.files.iter().map(|file| file.size);
+        sizes.fold(0, u64::saturating_add)
+    };
     let is_wanted = |package: &ManifestPackage| {
         let name = &package.relative_dir;
         packages.iter().any(|wanted| wanted.eq_ignore_ascii_case(name))
             // The host would not take it back.
             && validate_staged_package_name(name).is_ok_and(|taken| taken == *name)
+            && size(package) <= MAX_PACKAGE_UPLOAD_BYTES
     };
     manifest.packages.retain(is_wanted);
     if manifest.packages.is_empty() {
         return Kept::default();
     }
 
-    let folder = folder_in(&copies.folders[0]).join(uuid::Uuid::new_v4().to_string());
-    let folders = copies.folders.clone();
+    let data_dir = resolve_package_data_dir(joined);
+    let folder = folder_in(&data_dir).join(uuid::Uuid::new_v4().to_string());
     let put_aside = tokio::task::spawn_blocking(move || {
         let mut kept = Kept {
             folder,
             packages: Vec::new(),
         };
-        let taken =
-            take_from_other_servers(&folders, &kept.folder, &manifest, &AtomicBool::new(false));
-        if let Err(error) = taken {
+        let (from, go_on) = ([data_dir], AtomicBool::new(false));
+        if let Err(error) = take_from_other_servers(&from, &kept.folder, &manifest, &go_on) {
             log::warn!("No old files are put aside: {error}");
             return kept;
         }
+        // They may have been changed since they were synced, or a sync did not get to its end.
         manifest.packages.retain(|package| {
             let place = package_abs_path(&kept.folder, &package.relative_dir);
-            let mut files = package.files.iter();
-            files.all(|file| is_file_of_size(&place.join(&file.path), file.size))
+            hash_package_directory(&place, None)
+                .is_ok_and(|found| found.tree_checksum == package.tree_checksum)
         });
         kept.packages = manifest.packages;
         kept

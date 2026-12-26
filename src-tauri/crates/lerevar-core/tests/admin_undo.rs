@@ -11,8 +11,8 @@ use lerevar_core::admin::{
     clear_staging, execute_apply, load_pending, save_pending, staged_package_dir,
 };
 use lerevar_core::admin_client::load_order::LoadOrderEdit;
-use lerevar_core::admin_client::server::{read_server, Made, ManagedServer};
-use lerevar_core::admin_client::undo::{OwnCopies, UndoHistory, UndoableChange};
+use lerevar_core::admin_client::server::{read_server, ManagedServer};
+use lerevar_core::admin_client::undo::{ApplyAnswer, UndoAnswer, UndoHistory, UndoableChange};
 use lerevar_core::admin_client::{AdminClient, AdminProblem, AdminProblemKind, AdminUploads};
 use lerevar_core::data::{InstanceConfig, LerevarConfig};
 use lerevar_core::instance_data::{load_load_order, LoadOrder};
@@ -111,30 +111,38 @@ impl<'a> App<'a> {
         self.history.uploaded(&self.client, &sent.await.unwrap());
     }
 
+    async fn try_apply(&self, agreed: &[&str]) -> Result<ApplyAnswer, AdminProblem> {
+        let agreed: Vec<String> = agreed.iter().map(|name| name.to_string()).collect();
+        let seen = self.look().await.seen;
+        self.history
+            .apply(&self.client, &seen, Some(&self.joined), &agreed)
+            .await
+    }
+
     /// Applies what waits, and expects that all of it can be taken back.
     async fn apply(&self) -> ManagedServer {
-        let config = LerevarConfig::default();
-        let copies = OwnCopies::of(self.joined.clone(), &config);
-        let seen = self.look().await.seen;
-        let answer = self
-            .history
-            .apply(&self.client, &seen, Some(&copies), false)
-            .await
-            .unwrap();
+        let answer = self.try_apply(&[]).await.unwrap();
         assert_eq!(answer.gone, Vec::<String>::new());
         answer.made.unwrap().unwrap()
     }
 
-    async fn try_undo(&self) -> Result<Made, AdminProblem> {
-        let step = self.look().await.undo.expect("something to take back");
+    async fn undo_step(&self, id: &str) -> Result<UndoAnswer, AdminProblem> {
         let sink = Arc::new(NullEventSink);
         self.history
-            .undo(&self.client, &step.id, &self.uploads, sink, "undo")
+            .undo(&self.client, id, &self.uploads, sink, "undo")
             .await
     }
 
+    async fn try_undo(&self) -> Result<UndoAnswer, AdminProblem> {
+        let step = self.look().await.undo.expect("something to take back");
+        self.undo_step(&step.id).await
+    }
+
+    /// Takes the last change back, and expects that none of it is left alone.
     async fn undo(&self) -> ManagedServer {
-        self.try_undo().await.unwrap().unwrap()
+        let answer = self.try_undo().await.unwrap();
+        assert_eq!(answer.stay, Vec::<String>::new());
+        answer.made.unwrap()
     }
 
     /// Where the old files are put aside.
@@ -191,6 +199,53 @@ fn names(server: &ManagedServer) -> Vec<&str> {
 fn applied_by_bo(host: &CoAdminHost) {
     let root = host.data_dir.parent().unwrap();
     execute_apply("co-admin-instance", "Friday Server", root, &host.data_dir).unwrap();
+}
+
+const BOS: &[u8] = b"bo's own version";
+
+fn uploaded_by_bo(host: &CoAdminHost, package: &str) {
+    host.stage_by_hand(package);
+    write(
+        &staged_package_dir(&host.data_dir, package).join("textures/a.dds"),
+        BOS,
+    );
+}
+
+/// Something in front of `host` that answers as `instead` says, for the paths it names. The
+/// host gets the request all the same where that is `true`.
+async fn in_front_of(host: &CoAdminHost, instead: fn(&str) -> Option<(bool, u16)>) -> String {
+    use axum::extract::Request;
+    use axum::response::IntoResponse as _;
+
+    let behind = host.address.clone();
+    let proxy = move |request: Request| async move {
+        let instead = instead(request.uri().path());
+        let instead =
+            instead.map(|(passes, code)| (passes, reqwest::StatusCode::from_u16(code).unwrap()));
+        if let Some((false, code)) = instead {
+            return code.into_response();
+        }
+        let (parts, body) = request.into_parts();
+        let mut headers = parts.headers;
+        headers.remove("host");
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let reply = reqwest::Client::new()
+            .request(parts.method, format!("{behind}{}", parts.uri))
+            .headers(headers)
+            .body(body);
+        let reply = reply.send().await.unwrap();
+        match instead {
+            Some((_, code)) => code.into_response(),
+            None => (reply.status(), reply.bytes().await.unwrap()).into_response(),
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let router = axum::Router::new().fallback(proxy);
+        axum::serve(listener, router).await.unwrap();
+    });
+    address
 }
 
 #[tokio::test]
@@ -323,20 +378,23 @@ async fn what_cannot_come_back_is_not_applied_before_the_co_admin_agrees() {
     app.remove("ModA").await;
     app.remove("ModB").await;
 
-    let page = app.look().await;
-    let copies = OwnCopies::of(app.joined.clone(), &LerevarConfig::default());
-    for (copies, gone) in [(Some(&copies), &["ModA"][..]), (None, &["ModA", "ModB"])] {
-        let apply = |agreed| app.history.apply(&app.client, &page.seen, copies, agreed);
-        let answer = apply(false).await.unwrap();
+    let left = || std::fs::read_dir(app.put_aside()).unwrap().count();
+    let seen = app.look().await.seen;
+    let apply_without_a_copy = |agreed| app.history.apply(&app.client, &seen, None, agreed);
+    let agreed = ["ModA".to_string()];
+    for (answer, gone) in [
+        (app.try_apply(&[]).await, &["ModA"][..]),
+        (apply_without_a_copy(&[]).await, &["ModA", "ModB"]),
+        // It is about more than what they have agreed to.
+        (apply_without_a_copy(&agreed).await, &["ModA", "ModB"]),
+    ] {
+        let answer = answer.unwrap();
         assert_eq!(answer.made, None);
         assert_eq!(answer.gone, gone);
         assert!(host.data_dir.join("ModA").is_dir());
     }
-    let left = || std::fs::read_dir(app.put_aside()).unwrap().count();
     assert_eq!(left(), 0, "nothing is kept for what was not done");
-    let agreed = app
-        .history
-        .apply(&app.client, &page.seen, Some(&copies), true);
+    let agreed = app.try_apply(&["ModA"]);
     let page = agreed.await.unwrap().made.unwrap().unwrap();
     assert!(!host.data_dir.join("ModA").exists());
     let UndoableChange::Apply { gone, .. } = page.undo.unwrap().change else {
@@ -427,11 +485,7 @@ async fn what_somebody_else_has_applied_or_thrown_away_is_not_offered() {
     app.remove("ModC").await;
     let step = app.look().await.undo.unwrap();
     applied_by_bo(&host);
-    let sink = Arc::new(NullEventSink);
-    let late = app
-        .history
-        .undo(&app.client, &step.id, &app.uploads, sink, "undo");
-    let problem = late.await.unwrap_err();
+    let problem = app.undo_step(&step.id).await.unwrap_err();
     assert!(problem.message.contains("any more"), "{problem}");
     assert_eq!(app.look().await.undo, None);
     let mut pending = load_pending(&host.data_dir).unwrap();
@@ -452,41 +506,168 @@ async fn what_somebody_else_has_applied_or_thrown_away_is_not_offered() {
 /// A proxy in front of the host gives up on an apply that takes long, and the host goes on.
 #[tokio::test]
 async fn an_apply_without_an_answer_can_be_taken_back() {
-    use axum::extract::Request;
-    use axum::response::IntoResponse as _;
-
     let host = CoAdminHost::start(THREE).await;
-    let behind = host.address.clone();
-    let proxy = move |request: Request| async move {
-        let (parts, body) = request.into_parts();
-        let mut headers = parts.headers;
-        headers.remove("host");
-        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-        let reply = reqwest::Client::new()
-            .request(parts.method, format!("{behind}{}", parts.uri))
-            .headers(headers)
-            .body(body);
-        let reply = reply.send().await.unwrap();
-        if parts.uri.path() == "/admin/apply" {
-            return reqwest::StatusCode::GATEWAY_TIMEOUT.into_response();
-        }
-        (reply.status(), reply.bytes().await.unwrap()).into_response()
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        let router = axum::Router::new().fallback(proxy);
-        axum::serve(listener, router).await.unwrap();
-    });
-
-    let app = App::at(&host, &address);
+    let gives_up = |path: &str| (path == "/admin/apply").then_some((true, 504));
+    let app = App::at(&host, &in_front_of(&host, gives_up).await);
     app.sync().await;
     app.remove("ModA").await;
-    let seen = app.look().await.seen;
-    let copies = OwnCopies::of(app.joined.clone(), &LerevarConfig::default());
-    let applied = app.history.apply(&app.client, &seen, Some(&copies), false);
-    let problem = applied.await.unwrap_err();
+    app.upload("New", &["New/new.esp"]).await;
+    let problem = app.try_apply(&[]).await.unwrap_err();
     assert_eq!(problem.kind, AdminProblemKind::NoAnswer);
     assert!(!host.data_dir.join("ModA").exists());
     assert_eq!(names(&app.undo().await), ["ModA", "ModB", "ModC"]);
+}
+
+/// They were the last to decide about it, and see nothing of what an undo here does.
+#[tokio::test]
+async fn what_somebody_else_has_applied_since_is_left_alone() {
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    app.sync().await;
+    app.remove("ModA").await;
+    app.upload("ModB", &["ModB/b.esp", "ModB/extra.esp"]).await;
+    app.upload("Mine", &["Mine/mine.esp"]).await;
+    app.upload("Theirs", &["Theirs/theirs.esp"]).await;
+    app.turn_off("ModC").await;
+    app.apply().await;
+
+    for package in ["ModA", "ModB", "Theirs"] {
+        uploaded_by_bo(&host, package);
+    }
+    applied_by_bo(&host);
+    let answer = app.try_undo().await.unwrap();
+    assert_eq!(answer.stay, ["ModA", "ModB", "Theirs"]);
+    let page = answer.made.unwrap();
+    assert_eq!(page.changes.removed, ["Mine"]);
+    assert_eq!(page.changes.enabled, ["ModC"]);
+    assert!(page.changes.added.is_empty() && page.changes.replaced.is_empty());
+    app.sync().await;
+    app.apply().await;
+    for package in ["ModA", "ModB", "Theirs"] {
+        let theirs = host.data_dir.join(package).join("textures/a.dds");
+        assert_eq!(std::fs::read(theirs).unwrap(), BOS, "{package}");
+    }
+}
+
+/// The host tells no checksum of what is off. Then it counts who has applied something.
+#[tokio::test]
+async fn a_package_that_is_off_is_taken_back_unless_somebody_else_has_applied_something() {
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    app.sync().await;
+    app.upload("New", &["New/new.esp"]).await;
+    app.turn_off("New").await;
+    app.apply().await;
+    app.turn_off("ModC").await;
+    app.apply().await;
+    app.undo().await;
+    let page = app.undo().await;
+    assert_eq!(page.changes.removed, ["New"]);
+
+    let seen = page.seen;
+    let discarded = app.history.discard(&app.client, &seen).await;
+    discarded.unwrap().unwrap();
+    app.undo().await;
+    uploaded_by_bo(&host, "ModA");
+    applied_by_bo(&host);
+    let answer = app.try_undo().await.unwrap();
+    assert_eq!(answer.stay, ["New"]);
+    assert_eq!(answer.made.unwrap().changes.removed, Vec::<String>::new());
+}
+
+/// Its size alone does not say that it is what the host has.
+#[tokio::test]
+async fn a_changed_copy_is_no_copy() {
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    app.sync().await;
+    let own = host.root.join("joined/data/ModA/a.esp");
+    let changed = std::fs::read(&own).unwrap().to_ascii_uppercase();
+    std::fs::remove_file(&own).unwrap();
+    std::fs::write(&own, changed).unwrap();
+    app.remove("ModA").await;
+    let answer = app.try_apply(&[]).await.unwrap();
+    assert_eq!((answer.made, answer.gone), (None, vec!["ModA".to_string()]));
+    assert!(host.data_dir.join("ModA").is_dir());
+}
+
+#[tokio::test]
+async fn an_upload_that_is_taken_back_leaves_what_was_there_before_it() {
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    // The host keeps only the last of them.
+    app.upload("New", &["New/one.esp"]).await;
+    app.upload("new", &["New/two.esp"]).await;
+    let page = app.undo().await;
+    assert_eq!(names(&page), ["ModA", "ModB", "ModC"]);
+    assert_eq!(page.undo, None);
+
+    app.remove("ModA").await;
+    app.upload("ModA", &["ModA/other.esp"]).await;
+    let page = app.undo().await;
+    assert_eq!(page.changes.removed, ["ModA"]);
+    assert_eq!(names(&app.undo().await), ["ModA", "ModB", "ModC"]);
+}
+
+#[tokio::test]
+async fn what_an_older_host_cannot_take_back_does_not_stand_in_the_way() {
+    let host = CoAdminHost::start(THREE).await;
+    let knows_no_keep = |path: &str| path.ends_with("/keep").then_some((false, 404));
+    let app = App::at(&host, &in_front_of(&host, knows_no_keep).await);
+    app.turn_off("ModC").await;
+    app.remove("ModA").await;
+    let problem = app.try_undo().await.unwrap_err();
+    assert_eq!(problem.kind, AdminProblemKind::Unsupported);
+    let page = app.undo().await;
+    assert_eq!(page.changes.disabled, Vec::<String>::new());
+    assert_eq!(page.changes.removed, ["ModA"]);
+}
+
+/// The removal cannot be taken back once the files are gone, and the apply can when it is done.
+#[tokio::test]
+async fn an_apply_that_stopped_halfway_is_finished_before_it_is_taken_back() {
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    app.sync().await;
+    app.remove("ModA").await;
+    std::fs::rename(host.data_dir.join("ModA"), host.root.join("deleted")).unwrap();
+    let problem = app.try_undo().await.unwrap_err();
+    assert_eq!(problem.kind, AdminProblemKind::Conflict);
+    assert!(problem.message.contains("Apply again"), "{problem}");
+    app.apply().await;
+    assert_eq!(names(&app.undo().await), ["ModA", "ModB", "ModC"]);
+}
+
+#[tokio::test]
+async fn another_server_at_the_address_gets_nothing_of_the_one_before() {
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    app.sync().await;
+    app.remove("ModA").await;
+    let step = app.apply().await.undo.unwrap();
+    let another = Some("another".to_string());
+    host.context.sync_host.lock().unwrap().hosting_instance_id = another;
+    let problem = app.undo_step(&step.id).await.unwrap_err();
+    assert!(problem.message.contains("any more"), "{problem}");
+    assert!(load_pending(&host.data_dir).unwrap().is_empty());
+    assert_eq!(app.look().await.undo, None);
+}
+
+#[tokio::test]
+async fn the_old_files_of_the_last_five_applies_are_kept() {
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    app.sync().await;
+    for version in 0..6 {
+        app.upload("ModA", &[&format!("ModA/{version}.esp")]).await;
+        app.apply().await;
+        app.sync().await;
+    }
+    assert_eq!(std::fs::read_dir(app.put_aside()).unwrap().count(), 5);
+    let mut page = app.look().await;
+    for _ in 0..5 {
+        assert!(page.undo.is_some());
+        page = app.undo().await;
+    }
+    assert_eq!(page.undo, None);
 }

@@ -30,9 +30,39 @@ function editInWords(edit: LoadOrderEdit): string {
   }
 }
 
+/**
+ * What came of taking `change` back, where the page does not show that by itself. `stay` are
+ * the packages that are left as they are, and `waits` says whether there is anything to apply.
+ */
+export function undoneInWords(
+  change: UndoableChange,
+  stay: string[],
+  waits: boolean,
+): string | null {
+  const sentences: string[] = [];
+  if (change.kind === "apply" && waits) {
+    sentences.push(
+      "The way back is ready. The players get it when you apply it.",
+    );
+  }
+  if (stay.length > 0) {
+    const are = stay.length > 1 ? "stay as they are" : "stays as it is";
+    sentences.push(
+      `${stay.join(", ")} ${are}, since somebody else may have changed ${stay.length > 1 ? "them" : "it"} since.`,
+    );
+  }
+  return sentences.length > 0 ? sentences.join(" ") : null;
+}
+
 type KeyPress = Pick<
   KeyboardEvent,
-  "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey" | "defaultPrevented"
+  | "key"
+  | "ctrlKey"
+  | "metaKey"
+  | "shiftKey"
+  | "altKey"
+  | "repeat"
+  | "defaultPrevented"
 > & { target: unknown };
 
 /** Whether it is Ctrl+Z, or Cmd+Z, for the page and not for a text that is being written. */
@@ -46,6 +76,7 @@ export function asksForUndo(press: KeyPress): boolean {
     press.ctrlKey !== press.metaKey &&
     !press.shiftKey &&
     !press.altKey &&
+    !press.repeat &&
     !press.defaultPrevented &&
     !writing
   );

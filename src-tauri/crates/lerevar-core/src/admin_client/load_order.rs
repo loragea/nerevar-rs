@@ -538,6 +538,7 @@ mod tests {
             pending,
             revision: None,
             plugin_order: Vec::new(),
+            package_checksums: Default::default(),
         }
     }
 

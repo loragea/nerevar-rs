@@ -348,15 +348,11 @@ function ServerPanel({
   const [asked, setAsked] = useState<{ seen: string; gone: string[] } | null>(
     null,
   );
-  const apply = (seen: string, althoughGone: boolean) =>
+  const apply = (seen: string, agreed: string[]) =>
     run(
       "apply",
       async () => {
-        const { made, gone } = await coAdminApi.apply(
-          place,
-          seen,
-          althoughGone,
-        );
+        const { made, gone } = await coAdminApi.apply(place, seen, agreed);
         if (!made) setAsked({ seen, gone });
         return made;
       },
@@ -423,7 +419,7 @@ function ServerPanel({
           // Not before the list shows what the last edit came to.
           disabled={busy || editing}
           undo={undo}
-          onApply={(seen) => apply(seen, false)}
+          onApply={(seen) => apply(seen, [])}
           onDiscard={(seen) =>
             run(
               "discard",
@@ -441,10 +437,10 @@ function ServerPanel({
       >
         <ConfirmContent
           title="Apply what cannot be undone?"
-          description={`This removes or replaces ${asked?.gone.join(", ") ?? ""}, and Undo could not bring back what the server has now, since this computer has no copy of it. It has the mods that were turned on when you last synced this server here.`}
+          description={`This removes or replaces ${asked?.gone.join(", ") ?? ""}, and Undo could not bring back what the server has now, since this computer has no copy to send. It has copies of the mods that were turned on when you last synced this server here, up to 4 GiB each.`}
           confirm="Apply all the same"
           onConfirm={() => {
-            if (asked) apply(asked.seen, true);
+            if (asked) apply(asked.seen, asked.gone);
           }}
         />
       </AlertDialog>

@@ -322,6 +322,12 @@ async fn a_joined_server_is_the_nearer_hosts() {
                 _ => [("inner", ""), ("friday", "friday")],
             };
             assert_eq!(found, expected, "at {}", host.id);
+            for (id, server) in expected {
+                let address = [host.address.address.as_str(), server].join("/");
+                let address = address.trim_end_matches('/');
+                let joined = app.hosts.joined_at(&config, &host.id, address).unwrap();
+                assert_eq!(joined.unwrap().id, id, "at {address}");
+            }
         }
     }
 }

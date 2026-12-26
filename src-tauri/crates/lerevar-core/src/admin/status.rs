@@ -7,6 +7,7 @@
 //! no `manifest.json`, and an embedder with no process manager cannot say
 //! whether TES3MP is up. Absent is reported as `null`, never guessed.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -129,6 +130,11 @@ pub struct AdminLoadOrder {
     /// than the field, and before the first manifest.
     #[serde(default)]
     pub plugin_order: Vec<String>,
+    /// One checksum over all files of each package that the served manifest gives players,
+    /// by its folder. So an app can tell whether a package is still the one it knows. Empty
+    /// from a host older than the field.
+    #[serde(default)]
+    pub package_checksums: BTreeMap<String, String>,
 }
 
 /// The body every staging write answers with: the whole pending set as
@@ -158,13 +164,18 @@ pub fn read_load_order(data_dir: &Path) -> Result<AdminLoadOrder, String> {
     let current = load_load_order(data_dir)?;
     let pending = load_pending(data_dir)?;
     let revision = staging_revision(&current, &pending)?;
+    let (plugin_order, packages) = load_manifest(data_dir)
+        .map(|manifest| (manifest.resolved.content, manifest.packages))
+        .unwrap_or_default();
+    let packages = packages.into_iter();
     Ok(AdminLoadOrder {
         current,
         pending: pending.load_order,
         revision: Some(revision),
-        plugin_order: load_manifest(data_dir)
-            .map(|manifest| manifest.resolved.content)
-            .unwrap_or_default(),
+        plugin_order,
+        package_checksums: packages
+            .map(|package| (package.relative_dir, package.tree_checksum))
+            .collect(),
     })
 }
 

@@ -11,7 +11,7 @@ use lerevar_core::admin_client::load_order::LoadOrderEdit;
 use lerevar_core::admin_client::server::{self, EditedServer, Made, ManagedServer};
 use lerevar_core::admin_client::servers::{self, HostServer, HostServers};
 use lerevar_core::admin_client::settings;
-use lerevar_core::admin_client::undo::{ApplyAnswer, OwnCopies, UndoHistory};
+use lerevar_core::admin_client::undo::{ApplyAnswer, UndoAnswer, UndoHistory};
 use lerevar_core::admin_client::{
     AdminAddress, AdminClient, AdminProblem, AdminUploads, ChosenArchive, FoundAddress, SavedHost,
     SavedHosts,
@@ -122,8 +122,8 @@ pub async fn remove_co_admin_package(
     )
 }
 
-/// Applies nothing yet if that deletes mods which this computer cannot bring back, unless the
-/// co-admin has agreed to it, with `although_gone`.
+/// Applies nothing yet if that deletes mods which this computer cannot bring back, unless they
+/// are among those that the co-admin has `agreed` to lose.
 #[tauri::command]
 pub async fn apply_co_admin_changes(
     hosts: State<'_, SavedHosts>,
@@ -132,14 +132,13 @@ pub async fn apply_co_admin_changes(
     host_id: String,
     address: String,
     seen: String,
-    although_gone: bool,
+    agreed: Vec<String>,
 ) -> Answer<ApplyAnswer> {
     let client = hosts.client(&host_id, &address)?;
     let config = config_of(&state)?;
     let joined = hosts.joined_at(&config, &host_id, &address)?;
-    let copies = joined.map(|joined| OwnCopies::of(joined, &config));
     let answer = history
-        .apply(&client, &seen, copies.as_ref(), although_gone)
+        .apply(&client, &seen, joined.as_ref(), &agreed)
         .await;
     explained(answer.map(|answer| ApplyAnswer {
         made: answer.made.map(explained),
@@ -170,14 +169,16 @@ pub async fn undo_co_admin_change(
     address: String,
     step: String,
     upload_id: String,
-) -> Answer<Made> {
+) -> Answer<UndoAnswer> {
     let client = app.state::<SavedHosts>().client(&host_id, &address)?;
     let sink = Arc::new(TauriEventSink::new(app));
-    explained_after(
-        history
-            .undo(&client, &step, &uploads, sink, &upload_id)
-            .await,
-    )
+    let answer = history
+        .undo(&client, &step, &uploads, sink, &upload_id)
+        .await;
+    explained(answer.map(|answer| UndoAnswer {
+        made: explained(answer.made),
+        ..answer
+    }))
 }
 
 #[tauri::command]

@@ -25,9 +25,10 @@ use super::server::{
 use super::upload::AdminUploads;
 use crate::admin::staging::now_rfc3339;
 use crate::admin::{says_the_same, StagedPackage};
+use crate::data::InstanceConfig;
 use crate::reporter::EventSink;
 
-pub use files::{delete_all, OwnCopies};
+pub use files::delete_all;
 pub use order::OrderChange;
 
 use files::{keep, Kept};
@@ -79,6 +80,17 @@ pub struct ApplyAnswer {
     pub gone: Vec<String>,
 }
 
+/// What came of taking a change back.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UndoAnswer {
+    pub made: Made,
+    /// The packages that the change was about and that are left as they are, since somebody
+    /// else has changed them since, or may have.
+    pub stay: Vec<String>,
+}
+
 #[derive(Debug)]
 struct Step {
     id: String,
@@ -98,7 +110,18 @@ enum Does {
         added: Vec<String>,
         /// Those that it had, and as it had them.
         kept: Kept,
+        /// [`ManagedServer::served_since`] before it.
+        served_before: Option<String>,
     },
+}
+
+/// A package on the server, as an apply of this app has left it.
+#[derive(Debug)]
+struct Left {
+    /// Of its files. The host does not tell that of a package that is turned off.
+    checksum: Option<String>,
+    /// The last mod list that is known to have it like that.
+    served_since: Option<String>,
 }
 
 impl Step {
@@ -124,10 +147,13 @@ struct History {
     unanswered: Option<Arc<Step>>,
     /// The uploads it has made, by when they were staged, with the step that they took back.
     sent: HashMap<String, Option<String>>,
+    /// The last apply, until the server has been seen after it.
+    unseen: Option<Arc<Step>>,
+    /// The packages that its applies have changed, in lowercase. `None` if it is deleted.
+    left: HashMap<String, Option<Left>>,
     last_seen: Option<LastSeen>,
 }
 
-#[derive(PartialEq)]
 struct LastSeen {
     state: String,
     instance: Option<String>,
@@ -151,12 +177,90 @@ impl History {
         self.waiting.push(step);
     }
 
+    /// The host drops an upload when there is a next one of the same name.
+    fn note_upload(&mut self, upload: &StagedPackage) {
+        let is_same = |of: &StagedPackage| of.name.eq_ignore_ascii_case(&upload.name);
+        self.waiting
+            .retain(|step| !matches!(&step.does, Does::Upload(earlier) if is_same(earlier)));
+        self.sent.insert(upload.staged_at.clone(), None);
+        let package = upload.name.clone();
+        let named = UndoableChange::Upload { package };
+        self.note(Step::new(named, Does::Upload(upload.clone())));
+    }
+
+    fn has_removed(&self, package: &str) -> bool {
+        self.waiting.iter().any(|step| match &step.does {
+            Does::Removal(removed, _) => removed.eq_ignore_ascii_case(package),
+            _ => false,
+        })
+    }
+
     fn note_applied(&mut self, step: Arc<Step>) {
         self.nothing_waits();
         if self.applied.len() == MOST_APPLIED {
             self.applied.remove(0);
         }
+        self.unseen = Some(step.clone());
         self.applied.push(step);
+    }
+
+    /// Notes how the last apply has left the server's packages, for telling later which of
+    /// them somebody else has changed.
+    fn note_left(&mut self, server: &ManagedServer) {
+        let Some(step) = self.unseen.take() else {
+            return;
+        };
+        let Does::Apply {
+            added,
+            kept,
+            served_before,
+            ..
+        } = &step.does
+        else {
+            return;
+        };
+        let served_since = server.served_since();
+        // The host has refused the apply if somebody else had made another one before it.
+        for left in self.left.values_mut().flatten() {
+            if left.served_since == *served_before {
+                left.served_since = served_since.clone();
+            }
+        }
+        let kept = kept.packages.iter().map(|package| &package.relative_dir);
+        for package in kept.chain(added) {
+            let package = package.to_ascii_lowercase();
+            let there = server.on_server.get(&package);
+            let left = there.map(|checksum| Left {
+                checksum: checksum.clone(),
+                served_since: served_since.clone(),
+            });
+            self.left.insert(package, left);
+        }
+    }
+
+    /// Those of the packages that an apply changed which are not as this app has left them.
+    fn changed_since(&self, server: &ManagedServer, added: &[String], kept: &Kept) -> Vec<String> {
+        let is_changed = |package: &String| {
+            let package = package.to_ascii_lowercase();
+            match (self.left.get(&package), server.on_server.get(&package)) {
+                (Some(None), None) => false,
+                (Some(Some(left)), Some(checksum)) => {
+                    let is_served_as_before =
+                        left.served_since.is_some() && left.served_since == server.served_since();
+                    !is_served_as_before && (checksum.is_none() || *checksum != left.checksum)
+                }
+                _ => true,
+            }
+        };
+        let is_there = |package: &&String| {
+            let package = package.to_ascii_lowercase();
+            server.on_server.contains_key(&package)
+        };
+        let kept = kept.packages.iter().map(|package| &package.relative_dir);
+        kept.chain(added.iter().filter(is_there))
+            .filter(|package| is_changed(package))
+            .cloned()
+            .collect()
     }
 
     fn nothing_waits(&mut self) {
@@ -184,30 +288,33 @@ impl History {
         let now = LastSeen {
             state: server.seen.clone(),
             instance: server.status.instance_id.clone(),
-            served_since: server
-                .status
-                .manifest
-                .as_ref()
-                .map(|manifest| manifest.generated_at.clone()),
+            served_since: server.served_since(),
         };
-        let before = self.last_seen.replace(now);
-        let (Some(before), Some(now)) = (before, &self.last_seen) else {
-            return;
-        };
-        if before.instance != now.instance {
+        let mut before = self.last_seen.take();
+        let is_another = |before: &LastSeen| before.instance != now.instance;
+        if before.as_ref().is_some_and(is_another) {
             // Another server has got the address.
             *self = Self::default();
-            return;
+            before = None;
         }
+        self.note_left(server);
+        let before = before.map(|before| (before.state, before.served_since));
+        let now = self.last_seen.insert(now);
         let waits = server.status.pending_changes.is_some();
-        if ours || waits || before.state == now.state {
+        let Some((state, served_since)) = before else {
+            return;
+        };
+        if ours || waits || state == now.state {
             return;
         }
+        let was_applied = served_since != now.served_since;
         // Somebody else has applied what waited or thrown it away, or it was the apply that
         // had no answer.
-        let was_applied = before.served_since != now.served_since;
         match self.unanswered.take() {
-            Some(step) if was_applied => self.note_applied(step),
+            Some(step) if was_applied => {
+                self.note_applied(step);
+                self.note_left(server);
+            }
             _ if was_applied => self.applied.truncate(self.applied.len() - self.taken_back),
             _ => {}
         }
@@ -317,13 +424,7 @@ impl UndoHistory {
 
     /// Notes what [`AdminUploads::upload`] has sent.
     pub fn uploaded(&self, client: &AdminClient, upload: &StagedPackage) {
-        let named = UndoableChange::Upload {
-            package: upload.name.clone(),
-        };
-        self.of(client, |history| {
-            history.sent.insert(upload.staged_at.clone(), None);
-            history.note(Step::new(named, Does::Upload(upload.clone())));
-        });
+        self.of(client, |history| history.note_upload(upload));
     }
 
     pub async fn discard(&self, client: &AdminClient, seen: &str) -> Result<Made, AdminProblem> {
@@ -333,14 +434,14 @@ impl UndoHistory {
     }
 
     /// Applies what is staged, if it is still what `seen` names. The old files of what that
-    /// deletes are put aside from `copies` first. If some are not there, nothing is applied
-    /// before the co-admin has agreed to it, with `although_gone`.
+    /// deletes are put aside first, from the server as it was `joined` on this computer. If
+    /// some are not there, nothing is applied before the co-admin has `agreed` to lose them.
     pub async fn apply(
         &self,
         client: &AdminClient,
         seen: &str,
-        copies: Option<&OwnCopies>,
-        although_gone: bool,
+        joined: Option<&InstanceConfig>,
+        agreed: &[String],
     ) -> Result<ApplyAnswer, AdminProblem> {
         let state = ServerState::read(client).await?;
         if state.seen() != seen {
@@ -356,21 +457,23 @@ impl UndoHistory {
                 false => added.push(upload.name),
             }
         }
-        let kept = match copies {
-            Some(copies) if !deleted.is_empty() => keep(&deleted, copies).await,
+        let kept = match joined {
+            Some(joined) if !deleted.is_empty() => keep(&deleted, joined).await,
             _ => Kept::default(),
         };
         let comes_back = Names::of(kept.packages.iter().map(|package| &package.relative_dir));
         deleted.retain(|package| !comes_back.has(package));
         let gone: Vec<String> = deleted.iter().map(|package| host_name(package)).collect();
-        if !gone.is_empty() && !although_gone {
+        if gone.iter().any(|package| !agreed.contains(package)) {
             return Ok(ApplyAnswer { made: None, gone });
         }
 
-        let order = OrderChange {
-            after: state.order_after_apply(),
-            before: state.load_order.current,
-        };
+        let after = state.order_after_apply();
+        let order = OrderChange::new(
+            state.load_order.current,
+            after,
+            &state.load_order.plugin_order,
+        );
         let does_something = !added.is_empty()
             || !kept.packages.is_empty()
             || !says_the_same(&order.before, &order.after);
@@ -378,7 +481,14 @@ impl UndoHistory {
             at: now_rfc3339(),
             gone: gone.clone(),
         };
-        let step = Step::new(named, Does::Apply { order, added, kept });
+        let served_before = state.status.manifest.map(|manifest| manifest.generated_at);
+        let does = Does::Apply {
+            order,
+            added,
+            kept,
+            served_before,
+        };
+        let step = Step::new(named, does);
         match apply_changes_seen(client, seen).await {
             Ok(made) => {
                 self.of(client, |history| match does_something {
@@ -412,59 +522,93 @@ impl UndoHistory {
         uploads: &AdminUploads,
         sink: Arc<dyn EventSink>,
         upload_id: &str,
-    ) -> Result<Made, AdminProblem> {
+    ) -> Result<UndoAnswer, AdminProblem> {
         let too_late = || {
             AdminProblem::local(
                 "This cannot be taken back here any more, since somebody else has changed it. The \
                  page shows how it is now.",
             )
         };
+        let server = self.show(client, read_server(client).await?);
         let step = self.of(client, |history| {
             let mut steps = history.waiting.iter().chain(&history.applied);
             steps.find(|step| step.id == id).cloned()
         });
         let step = step.ok_or_else(too_late)?;
+        let mut stay = Vec::new();
         let done = match &step.does {
             Does::Edit(change) => order_back(client, Some(change)).await,
             Does::Removal(package, change) => removal_back(client, package, change).await,
-            Does::Upload(upload) => upload_back(client, upload).await,
-            Does::Apply { order, added, kept } => {
+            Does::Upload(upload) => {
+                let done = upload_back(client, upload).await;
+                // The host had dropped the mark for the upload.
+                let marks = self.of(client, |history| history.has_removed(&upload.name));
+                match done {
+                    Ok(()) if marks => remove_telling(client, &upload.name, None)
+                        .await
+                        .map(drop)
+                        .map_err(NotTakenBack::Problem),
+                    done => done,
+                }
+            }
+            Does::Apply {
+                order, added, kept, ..
+            } => {
+                stay = self.of(client, |history| {
+                    history.changed_since(&server, added, kept)
+                });
+                let order = order.without(&Names::of(&stay));
                 let sending = Sending {
                     uploads,
                     sink,
                     upload_id,
                 };
-                match self.packages_back(client, id, added, kept, sending).await {
-                    Ok(()) => order_back(client, Some(order)).await,
+                let back = self.packages_back(client, &step, &stay, sending);
+                match back.await {
+                    Ok(()) => order_back(client, Some(&order)).await,
                     Err(problem) => Err(problem.into()),
                 }
             }
         };
         match done {
             Ok(()) => self.of(client, |history| history.is_taken_back(id)),
-            Err(NotTakenBack::Problem(problem)) => return Err(problem),
+            Err(NotTakenBack::Problem(problem)) => {
+                if problem.kind == AdminProblemKind::Unsupported {
+                    // It never will be, and stands before what can be taken back.
+                    self.of(client, |history| history.forget(id));
+                }
+                return Err(problem);
+            }
             Err(NotTakenBack::TooLate) => {
                 self.of(client, |history| history.forget(id));
                 return Err(too_late());
             }
         }
-        Ok(self.read(client).await)
+        Ok(UndoAnswer {
+            made: self.read(client).await,
+            stay: stay.iter().map(|package| host_name(package)).collect(),
+        })
     }
 
     /// Stages the packages that an apply deleted, and marks those for removal that it brought.
+    /// Those that `stay` are left alone.
     async fn packages_back(
         &self,
         client: &AdminClient,
-        step: &str,
-        added: &[String],
-        kept: &Kept,
+        step: &Step,
+        stay: &[String],
         sending: Sending<'_>,
     ) -> Result<(), AdminProblem> {
-        for package in &kept.packages {
+        let Does::Apply { added, kept, .. } = &step.does else {
+            return Ok(());
+        };
+        let step = &step.id;
+        let packages = kept.packages.iter();
+        for package in packages.filter(|package| !stay.contains(&package.relative_dir)) {
             let name = &package.relative_dir;
             if let Some(there) = self.own_upload(client, name).await? {
                 let of = |history: &mut History| history.sent.get(&there).cloned().flatten();
-                if self.of(client, of).as_deref() == Some(step) {
+                if self.of(client, of).as_deref() == Some(step.as_str()) {
                     // It was sent before, and something went wrong after it.
                     continue;
                 }
@@ -476,10 +620,10 @@ impl UndoHistory {
                 .send_back(client, sink, upload_id, files_in, package);
             let staged_at = sent.await?.staged_at;
             self.of(client, |history| {
-                history.sent.insert(staged_at, Some(step.to_string()))
+                history.sent.insert(staged_at, Some(step.clone()))
             });
         }
-        for name in added {
+        for name in added.iter().filter(|name| !stay.contains(name)) {
             if let Some(staged_at) = self.own_upload(client, name).await? {
                 remove_package(client, name, Some(&staged_at)).await??;
             }
