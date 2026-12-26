@@ -217,7 +217,7 @@ export function ModsSection({
       >
         <ConfirmContent
           title={`Remove ${asked ?? ""}?`}
-          description="At the next apply it is deleted from the server, and from the players' copies at their next sync. Until then you can only take this back by throwing away all waiting changes."
+          description="At the next apply it is deleted from the server, and from the players' copies at their next sync. Undo takes this back."
           confirm="Remove"
           onConfirm={() => {
             if (asked) {

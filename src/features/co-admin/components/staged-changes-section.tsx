@@ -4,8 +4,12 @@ import {
   ConfirmButton,
   Section,
 } from "@/features/co-admin/components/co-admin-ui";
+import { Progress } from "@/components/ui/progress";
+import type { useUndo } from "@/features/co-admin/hooks/use-undo";
+import { changeInWords } from "@/features/co-admin/lib/undo";
+import { formatByteSize } from "@/lib/format";
 import type { ApplyChanges, ManagedServer, StagedPackage } from "@/types";
-import { Check, Loader2, Undo2 } from "lucide-react";
+import { Check, Loader2, Undo2, X } from "lucide-react";
 import { useRef, type ReactNode } from "react";
 
 /** What an apply would change, and the buttons to do it or to forget it. */
@@ -14,6 +18,7 @@ export function StagedChangesSection({
   applying,
   discarding,
   disabled,
+  undo,
   onApply,
   onDiscard,
 }: {
@@ -21,6 +26,7 @@ export function StagedChangesSection({
   applying: boolean;
   discarding: boolean;
   disabled: boolean;
+  undo: ReturnType<typeof useUndo>;
   /** `seen` names the state that was on the screen ({@link ManagedServer}). */
   onApply: (seen: string) => void;
   onDiscard: (seen: string) => void;
@@ -33,7 +39,9 @@ export function StagedChangesSection({
       <Section
         title="Changes"
         description="Nothing is waiting. What you change above is collected here first, and reaches the players only when you apply it."
-      />
+      >
+        <Undo undo={undo} disabled={disabled} />
+      </Section>
     );
   }
 
@@ -76,7 +84,7 @@ export function StagedChangesSection({
               {discarding ? (
                 <Loader2 className="animate-spin" data-icon="inline-start" />
               ) : (
-                <Undo2 data-icon="inline-start" />
+                <X data-icon="inline-start" />
               )}
               Throw away
             </Button>
@@ -89,7 +97,92 @@ export function StagedChangesSection({
           mods this takes minutes. It goes on if you leave this page.
         </p>
       ) : null}
+      <Undo undo={undo} disabled={disabled} />
     </Section>
+  );
+}
+
+/** What was changed last from this computer, and the button that takes it back. */
+function Undo({
+  undo: { last, undoing, sending, start, cancel },
+  disabled,
+}: {
+  undo: ReturnType<typeof useUndo>;
+  disabled: boolean;
+}) {
+  if (!last && !undoing) return null;
+  const change = last?.change;
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <Button
+          variant="outline"
+          className="h-10 text-base"
+          title="Ctrl+Z"
+          disabled={disabled || !last}
+          onClick={start}
+        >
+          {undoing ? (
+            <Loader2 className="animate-spin" data-icon="inline-start" />
+          ) : (
+            <Undo2 data-icon="inline-start" />
+          )}
+          Undo
+        </Button>
+        {change ? (
+          <p
+            className={`min-w-0 flex-1 basis-60 break-words ${CO_ADMIN_TEXT_CLASS}`}
+          >
+            Your last change: {changeInWords(change)}.
+          </p>
+        ) : null}
+      </div>
+      {change?.kind === "apply" && !undoing ? (
+        <p className={CO_ADMIN_TEXT_CLASS}>
+          Undo puts the mods back as they were before that. You see it here
+          first, and the players get it when you apply it.
+          {change.gone.length > 0
+            ? ` ${change.gone.join(", ")} cannot come back, since this computer had no copy.`
+            : null}
+        </p>
+      ) : null}
+      {undoing && sending ? (
+        <Sending sending={sending} onCancel={cancel} />
+      ) : null}
+    </div>
+  );
+}
+
+function Sending({
+  sending: { step, doneBytes, totalBytes },
+  onCancel,
+}: {
+  sending: NonNullable<ReturnType<typeof useUndo>["sending"]>;
+  onCancel: () => void;
+}) {
+  if (step === "sending" && doneBytes >= totalBytes) {
+    return (
+      <p className={CO_ADMIN_TEXT_CLASS}>
+        The old files are sent. The host is unpacking them.
+      </p>
+    );
+  }
+  const percent = totalBytes > 0 ? (doneBytes / totalBytes) * 100 : 0;
+  return (
+    <div className="flex items-center gap-3">
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <Progress value={percent} className="h-2" />
+        <p className="font-serif text-sm text-foreground/75">
+          {step === "repacking"
+            ? "Packing the old files: "
+            : "Sending the old files: "}
+          {formatByteSize(doneBytes)} of {formatByteSize(totalBytes)}
+        </p>
+      </div>
+      <Button size="sm" variant="outline" onClick={onCancel}>
+        Cancel
+      </Button>
+    </div>
   );
 }
 

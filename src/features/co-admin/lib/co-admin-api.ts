@@ -9,6 +9,7 @@ import type {
   AdminScriptSources,
   AdminScriptVersion,
   AdminServerScripts,
+  ApplyAnswer,
   ChosenArchive,
   EditedServer,
   FoundAddress,
@@ -86,10 +87,21 @@ export const coAdminApi = {
       package: name,
       stagedAt,
     }),
-  apply: (place: ServerPlace, seen: string) =>
-    invoke<Made>("apply_co_admin_changes", { ...place, seen }),
+  /**
+   * Applies nothing yet if that deletes mods which this computer cannot bring back, unless
+   * the co-admin has agreed to it.
+   */
+  apply: (place: ServerPlace, seen: string, agreed: string[]) =>
+    invoke<ApplyAnswer>("apply_co_admin_changes", {
+      ...place,
+      seen,
+      agreed,
+    }),
   discard: (place: ServerPlace, seen: string) =>
     invoke<Made>("discard_co_admin_changes", { ...place, seen }),
+  /** Old files that have to be sent for it are an upload with `uploadId`. */
+  undo: (place: ServerPlace, step: string, uploadId: string) =>
+    invoke<Made>("undo_co_admin_change", { ...place, step, uploadId }),
   restart: (place: ServerPlace) =>
     invoke<Made>("restart_co_admin_game_server", place),
   setDownloadPage: (place: ServerPlace, page: string) =>

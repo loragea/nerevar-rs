@@ -1,3 +1,4 @@
+export * from "./ApplyAnswer";
 export * from "./AppUpdateAction";
 export * from "./AppUpdateRelease";
 export * from "./AppUpdateStatus";
@@ -114,4 +115,6 @@ export * from "./HostServers";
 export * from "./JoinedServer";
 export * from "./OwnMods";
 export * from "./PublishedMods";
+export * from "./UndoableChange";
+export * from "./UndoStep";
 export * from "./UnreadableConfig";

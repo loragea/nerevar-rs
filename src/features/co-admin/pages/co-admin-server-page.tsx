@@ -1,3 +1,4 @@
+import { AlertDialog } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
@@ -5,6 +6,7 @@ import {
   BackLink,
   CO_ADMIN_CARD_CLASS,
   CO_ADMIN_TEXT_CLASS,
+  ConfirmContent,
   Section,
 } from "@/features/co-admin/components/co-admin-ui";
 import { CopyAddressButton } from "@/features/co-admin/components/copy-address";
@@ -30,6 +32,7 @@ import { useHostServers } from "@/features/co-admin/hooks/use-host-servers";
 import { useManagedServer } from "@/features/co-admin/hooks/use-managed-server";
 import { useServerScripts } from "@/features/co-admin/hooks/use-server-scripts";
 import { useServerSettings } from "@/features/co-admin/hooks/use-server-settings";
+import { useUndo } from "@/features/co-admin/hooks/use-undo";
 import {
   coAdminApi,
   type ServerPlace,
@@ -341,6 +344,22 @@ function ServerPanel({
       "The game server is back. Players can connect again.",
     );
 
+  // What an apply would delete for good, for the co-admin to agree to.
+  const [asked, setAsked] = useState<{ seen: string; gone: string[] } | null>(
+    null,
+  );
+  const apply = (seen: string, agreed: string[]) =>
+    run(
+      "apply",
+      async () => {
+        const { made, gone } = await coAdminApi.apply(place, seen, agreed);
+        if (!made) setAsked({ seen, gone });
+        return made;
+      },
+      "Applied. Players get the new mods at their next sync.",
+    );
+  const undo = useUndo(place, managed, busy);
+
   const onNews = useCallback(() => void refresh(), [refresh]);
 
   return (
@@ -399,13 +418,8 @@ function ServerPanel({
           discarding={action === "discard"}
           // Not before the list shows what the last edit came to.
           disabled={busy || editing}
-          onApply={(seen) =>
-            run(
-              "apply",
-              () => coAdminApi.apply(place, seen),
-              "Applied. Players get the new mods at their next sync.",
-            )
-          }
+          undo={undo}
+          onApply={(seen) => apply(seen, [])}
           onDiscard={(seen) =>
             run(
               "discard",
@@ -415,6 +429,21 @@ function ServerPanel({
           }
         />
       </div>
+      <AlertDialog
+        open={asked !== null}
+        onOpenChange={(open) => {
+          if (!open) setAsked(null);
+        }}
+      >
+        <ConfirmContent
+          title="Apply what cannot be undone?"
+          description={`This removes or replaces ${asked?.gone.join(", ") ?? ""}, and Undo could not bring back what the server has now, since this computer has no copy to send. It has copies of the mods that were turned on when you last synced this server here, up to 4 GiB each.`}
+          confirm="Apply all the same"
+          onConfirm={() => {
+            if (asked) apply(asked.seen, asked.gone);
+          }}
+        />
+      </AlertDialog>
       <Separator className="bg-border/60" />
       <ScriptsSection
         place={place}

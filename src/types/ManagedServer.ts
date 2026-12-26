@@ -2,6 +2,7 @@
 import type { AdminStatus } from "./AdminStatus";
 import type { ApplyChanges } from "./ApplyChanges";
 import type { ManagedPackage } from "./ManagedPackage";
+import type { UndoStep } from "./UndoStep";
 
 /**
  * Everything the co-admin page shows of a server.
@@ -23,4 +24,9 @@ pluginOrder: Array<string>,
 /**
  * Whether the host sorts the plugins itself.
  */
-pluginsSortedByHost: boolean, changes: ApplyChanges, };
+pluginsSortedByHost: boolean, changes: ApplyChanges, 
+/**
+ * What this app can take back next. Only an [`UndoHistory`](super::undo::UndoHistory)
+ * fills it in.
+ */
+undo: UndoStep | null, };

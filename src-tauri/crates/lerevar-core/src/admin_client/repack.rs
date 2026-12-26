@@ -1,4 +1,5 @@
-//! Making a `.zip` of a mod that comes as `.7z` or `.rar`, before it is sent.
+//! Making a `.zip` of a mod that comes as `.7z` or `.rar`, before it is sent, and of one that
+//! goes back to the host it came from ([`pack`]).
 //!
 //! Most mods are published like that, and a host unpacks neither. That stays so: whoever
 //! has stolen a token can send a host anything, and code that reads two more formats is
@@ -22,12 +23,15 @@ use rars::{
     ExtractionDecision,
 };
 use sevenz_rust2::{ArchiveEntry, ArchiveReader, Block, EncoderMethod, Password};
+use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use super::host_text::{host_name, host_words};
 use crate::admin::upload::MOST_FILES;
+use crate::instance_data::checksum::hex_encode;
+use crate::instance_data::ManifestPackage;
 use crate::lerevar_server::MAX_PACKAGE_UPLOAD_BYTES;
 
 /// An archive can ask for any amount of memory for what is unpacked last, its dictionary. The
@@ -85,31 +89,60 @@ pub(super) fn repack(
     stop: CancellationToken,
     told: impl FnMut(u64, u64) + 'static,
 ) -> Result<File, String> {
-    let no_file = |error: io::Error| {
-        format!(
-            "No .zip can be made of it in {}: {error}.",
-            folder.display()
-        )
-    };
-    std::fs::create_dir_all(folder).map_err(no_file)?;
-    let file = tempfile::tempfile_in(folder).map_err(no_file)?;
-    let zip = NewZip {
-        zip: ZipWriter::new(BufWriter::new(AtMost {
-            file,
-            at: 0,
-            most: MAX_PACKAGE_UPLOAD_BYTES,
-        })),
-        names: HashSet::new(),
-        done: 0,
-        total: 0,
-        stop,
-        told: Box::new(told),
-        problem: None,
-    };
+    let zip = NewZip::in_folder(folder, stop, told)?;
     or_in_words(|| match format {
         Repacked::SevenZip => repack_7z(archive, zip),
         Repacked::Rar => repack_rar(archive, zip),
     })
+}
+
+/// Makes a `.zip` of the files of `package`, which are in `files_in`, like [`repack`]. They
+/// have to be what the host had, whose checksums are in `package`.
+pub(super) fn pack(
+    files_in: &Path,
+    package: &ManifestPackage,
+    folder: &Path,
+    stop: CancellationToken,
+    told: impl FnMut(u64, u64) + 'static,
+) -> Result<File, String> {
+    let mut zip = NewZip::in_folder(folder, stop, told)?;
+    zip.total = package.total_size_bytes;
+    // A host drops a folder that everything is in. This one, and not one of the mod's own.
+    const AROUND_IT_ALL: &str = "mod";
+    let changed = |path: &str| {
+        let path = host_name(path);
+        format!("Its old files are not on this computer any more, or somebody has changed {path}.")
+    };
+    let begun = zip.begin_folder(AROUND_IT_ALL);
+    begun.map_err(|error| zip.why(error))?;
+    for entry in &package.files {
+        let file = File::open(files_in.join(&entry.path)).map_err(|_| changed(&entry.path))?;
+        let begun = zip.begin_file(&format!("{AROUND_IT_ALL}/{}", entry.path), entry.size);
+        begun.map_err(|error| zip.why(error))?;
+        let mut read = Hashed {
+            file,
+            hasher: Sha256::new(),
+        };
+        io::copy(&mut read, &mut zip).map_err(|error| zip.why(error))?;
+        if format!("sha256:{}", hex_encode(read.hasher.finalize())) != entry.checksum {
+            return Err(changed(&entry.path));
+        }
+    }
+    zip.finish()
+}
+
+/// Adds up what is read of a file.
+struct Hashed {
+    file: File,
+    hasher: Sha256,
+}
+
+impl Read for Hashed {
+    fn read(&mut self, piece: &mut [u8]) -> io::Result<usize> {
+        let read = self.file.read(piece)?;
+        self.hasher.update(&piece[..read]);
+        Ok(read)
+    }
 }
 
 fn open_7z(archive: &Path) -> Result<ArchiveReader<File>, String> {
@@ -375,6 +408,41 @@ struct NewZip {
 }
 
 impl NewZip {
+    fn in_folder(
+        folder: &Path,
+        stop: CancellationToken,
+        told: impl FnMut(u64, u64) + 'static,
+    ) -> Result<Self, String> {
+        let no_file = |error: io::Error| {
+            format!(
+                "No .zip can be made of it in {}: {error}.",
+                folder.display()
+            )
+        };
+        std::fs::create_dir_all(folder).map_err(no_file)?;
+        let file = tempfile::tempfile_in(folder).map_err(no_file)?;
+        Ok(Self {
+            zip: ZipWriter::new(BufWriter::new(AtMost {
+                file,
+                at: 0,
+                most: MAX_PACKAGE_UPLOAD_BYTES,
+            })),
+            names: HashSet::new(),
+            done: 0,
+            total: 0,
+            stop,
+            told: Box::new(told),
+            problem: None,
+        })
+    }
+
+    /// What `error` came from, if that was here, or else the error itself.
+    fn why(&mut self, error: io::Error) -> String {
+        self.problem
+            .take()
+            .unwrap_or_else(|| format!("It cannot be read: {error}."))
+    }
+
     fn go_on(&mut self) -> io::Result<()> {
         if self.stop.is_cancelled() {
             return Err(self.end_with("It was cancelled.".to_string()));

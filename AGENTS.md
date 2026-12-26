@@ -22,8 +22,10 @@ Tauri 2 application, three parts:
     (`admin_client/`: the HTTP client, `server.rs` for what a co-admin sees and
     changes on one server, `settings.rs` for its name, player limit, password and
     public listing, `servers.rs` for the servers of a host, `saved_hosts.rs` for the tokens the app remembers — which never go
-    to the web view, a log or an event — `upload.rs`, and `repack.rs`, which makes a
-    `.zip` of a `.7z` or `.rar` before it is sent, since a host unpacks neither), the embedded HTTP server (`lerevar_server/`),
+    to the web view, a log or an event — `upload.rs`, `repack.rs`, which makes a
+    `.zip` of a `.7z` or `.rar` before it is sent, since a host unpacks neither, and `undo/`, which
+    remembers what the app has changed on a server and takes it back: `order.rs` in the load
+    order, `files.rs` by the old files that it puts aside before an apply), the embedded HTTP server (`lerevar_server/`),
     the servers a host runs beside its first one, each below its name in the
     address (`hosted_servers/`; `list.rs` is the format of `servers.json`,
     `list_file.rs` writes it, `manage.rs`, `making.rs` and `settings.rs` are what co-admins do

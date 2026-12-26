@@ -14,8 +14,9 @@ use super::archive::package_name_from_archive;
 use super::client::AdminClient;
 use super::host_text::with_clean_names;
 use super::problem::{AdminProblem, AdminProblemKind};
-use super::repack::{repack, Repacked};
+use super::repack::{pack, repack, Repacked};
 use crate::admin::{validate_staged_package_name, AdminStatus, StagedPackage};
+use crate::instance_data::ManifestPackage;
 use crate::lerevar_server::MAX_PACKAGE_UPLOAD_BYTES;
 use crate::reporter::{emit_event, EventSink};
 use crate::runtime::acquire::detect_archive_format;
@@ -209,10 +210,43 @@ impl AdminUploads {
         let archive = archive.ok_or_else(|| {
             AdminProblem::local("This file was not chosen for an upload. Choose it again.")
         })?;
+        self.send_unless_cancelled(
+            client,
+            sink,
+            upload_id,
+            &What::Archive(archive),
+            package_name,
+        )
+        .await
+    }
+
+    /// Sends a package back to the host it came from, as [`AdminUploads::upload`] does an
+    /// archive. Its files are in `files_in`.
+    pub(super) async fn send_back(
+        &self,
+        client: &AdminClient,
+        sink: Arc<dyn EventSink>,
+        upload_id: &str,
+        files_in: PathBuf,
+        package: &ManifestPackage,
+    ) -> Result<StagedPackage, AdminProblem> {
+        let what = What::Package(files_in, Box::new(package.clone()));
+        self.send_unless_cancelled(client, sink, upload_id, &what, &package.relative_dir)
+            .await
+    }
+
+    async fn send_unless_cancelled(
+        &self,
+        client: &AdminClient,
+        sink: Arc<dyn EventSink>,
+        upload_id: &str,
+        what: &What,
+        package_name: &str,
+    ) -> Result<StagedPackage, AdminProblem> {
         let upload = Arc::new(Upload::default());
         locked(&self.under_way).insert(upload_id.to_string(), upload.clone());
         let result = tokio::select! {
-            result = self.send(client, sink, upload_id, &upload, &archive, package_name) => result,
+            result = self.send(client, sink, upload_id, &upload, what, package_name) => result,
             () = upload.cancelled.cancelled() => Err(AdminProblem::new(
                 AdminProblemKind::Cancelled,
                 "The upload was cancelled.",
@@ -237,12 +271,15 @@ impl AdminUploads {
         sink: Arc<dyn EventSink>,
         upload_id: &str,
         upload: &Arc<Upload>,
-        archive: &Path,
+        what: &What,
         package_name: &str,
     ) -> Result<StagedPackage, AdminProblem> {
         let name = validate_staged_package_name(package_name).map_err(AdminProblem::local)?;
-        archive_problem(archive)
-            .map_err(|reason| AdminProblem::local(format!("{}: {reason}", archive.display())))?;
+        if let What::Archive(archive) = what {
+            archive_problem(archive).map_err(|reason| {
+                AdminProblem::local(format!("{}: {reason}", archive.display()))
+            })?;
+        }
 
         // A token that is not accepted is found out before gigabytes are sent.
         let _: AdminStatus = client.get("/admin/status").await?.into_success()?.parse()?;
@@ -256,7 +293,19 @@ impl AdminUploads {
         let mut repacking = progress(AdminUploadStep::Repacking);
         let stop = upload.cancelled.clone();
         let told = move |done, total| repacking.tell(done, total);
-        let file = open_for_host(archive, &self.repack_in, stop, told).await?;
+        let file = match what {
+            What::Archive(archive) => open_for_host(archive, &self.repack_in, stop, told).await?,
+            What::Package(files_in, package) => {
+                let (files_in, package) = (files_in.clone(), package.clone());
+                let folder = self.repack_in.clone();
+                let packed = tokio::task::spawn_blocking(move || {
+                    pack(&files_in, &package, &folder, stop, told)
+                });
+                let packed = packed.await.unwrap_or_else(|error| Err(error.to_string()));
+                let problem = |reason| AdminProblem::local(format!("{name}: {reason}"));
+                tokio::fs::File::from_std(packed.map_err(problem)?)
+            }
+        };
 
         let mut sending = progress(AdminUploadStep::Sending);
         let upload = upload.clone();
@@ -275,6 +324,13 @@ impl AdminUploads {
         with_clean_names(&staged)
             .map_err(|error| AdminProblem::new(AdminProblemKind::HostFailed, error))
     }
+}
+
+/// What is sent.
+enum What {
+    Archive(PathBuf),
+    /// Files that the host had, and the folder they are in here.
+    Package(PathBuf, Box<ManifestPackage>),
 }
 
 struct Progress {

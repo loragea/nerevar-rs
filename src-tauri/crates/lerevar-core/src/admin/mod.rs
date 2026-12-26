@@ -67,14 +67,15 @@ pub use servers::{
 };
 pub use staging::{
     available_package_names, clear_staging, data_package_names, load_pending, pending_path,
-    save_pending, staged_archive_path, staged_package_dir, staging_dir, staging_revision,
-    validate_pending_load_order, validate_staged_package_name, PendingChanges, StagedPackage,
-    MAX_PACKAGE_NAME_LEN, PENDING_FILE, PENDING_SET_VERSION, STAGING_DIR,
+    save_pending, says_the_same, staged_archive_path, staged_package_dir, staging_dir,
+    staging_revision, validate_pending_load_order, validate_staged_package_name, PendingChanges,
+    StagedPackage, MAX_PACKAGE_NAME_LEN, PENDING_FILE, PENDING_SET_VERSION, STAGING_DIR,
 };
 pub use status::{
     build_admin_status, current_revision, read_load_order, read_pending, AdminGameServerDown,
     AdminLoadOrder, AdminLoadOrderSummary, AdminManifestSummary, AdminPendingChanges,
-    AdminPendingReply, AdminStatus, EXPECTED_REVISION_HEADER,
+    AdminPendingReply, AdminStatus, APPLY_ID_HEADER, EXPECTED_APPLY_HEADER,
+    EXPECTED_REVISION_HEADER,
 };
 pub use store::{
     add_admin, admins_file_path, generate_token, list_admins, load_admins, revoke_admin,

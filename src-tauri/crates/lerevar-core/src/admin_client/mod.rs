@@ -16,6 +16,7 @@ pub mod scripts;
 pub mod server;
 pub mod servers;
 pub mod settings;
+pub mod undo;
 pub mod upload;
 
 pub use archive::package_name_from_archive;

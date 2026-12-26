@@ -65,6 +65,7 @@ use crate::process_manager::ProcessManager;
 use crate::reporter::{EventSink, TauriEventSink};
 use crate::sync_client::SyncCoordinator;
 use crate::sync_host::{new_shared_hosting_manifest_cache, new_shared_sync_host};
+use lerevar_core::admin_client::undo::{self, UndoHistory};
 use lerevar_core::admin_client::{AdminUploads, SavedHosts};
 use lerevar_core::config::UnreadableConfig;
 use lerevar_core::morrowind_locate::MorrowindCandidate;
@@ -447,6 +448,10 @@ pub fn run() {
                 .lerevar_config
                 .clone();
 
+            // Normally nothing is left, since the end of the app does the same.
+            undo::delete_all(&startup_config);
+            app.manage(UndoHistory::default());
+
             if startup_config.onboarding_complete {
                 let sink = event_sink.clone();
                 tauri::async_runtime::spawn(supervisor::probe_startup_port_conflicts(
@@ -553,6 +558,7 @@ pub fn run() {
             co_admin::remove_co_admin_package,
             co_admin::apply_co_admin_changes,
             co_admin::discard_co_admin_changes,
+            co_admin::undo_co_admin_change,
             co_admin::restart_co_admin_game_server,
             co_admin::set_co_admin_download_page,
             co_admin::get_co_admin_settings,
@@ -593,6 +599,11 @@ pub fn run() {
                     // The window is closed by now, so nobody waits for this.
                     if let Err(error) = manager.stop_server_blocking() {
                         log::warn!("The game server may still run: {error}");
+                    }
+                    let config = app_handle.state::<Mutex<AppState>>();
+                    let config = config.lock().map(|state| state.lerevar_config.clone());
+                    if let Ok(config) = config {
+                        undo::delete_all(&config);
                     }
                 }
                 _ => {}

@@ -11,9 +11,12 @@ use lerevar_core::admin_client::load_order::LoadOrderEdit;
 use lerevar_core::admin_client::server::{self, EditedServer, Made, ManagedServer};
 use lerevar_core::admin_client::servers::{self, HostServer, HostServers};
 use lerevar_core::admin_client::settings;
+use lerevar_core::admin_client::undo::{ApplyAnswer, UndoHistory};
 use lerevar_core::admin_client::{
-    AdminAddress, AdminProblem, AdminUploads, ChosenArchive, FoundAddress, SavedHost, SavedHosts,
+    AdminAddress, AdminClient, AdminProblem, AdminUploads, ChosenArchive, FoundAddress, SavedHost,
+    SavedHosts,
 };
+use lerevar_core::data::LerevarConfig;
 use tauri::{AppHandle, Manager, State};
 
 use crate::reporter::TauriEventSink;
@@ -29,17 +32,28 @@ fn explained_after(answer: Answer<Made>) -> Answer<Made> {
     explained(answer.map(explained))
 }
 
+/// The same for a change that the history does not take back.
+fn explained_with(
+    history: &UndoHistory,
+    client: &AdminClient,
+    answer: Answer<Made>,
+) -> Answer<Made> {
+    explained_after(answer.map(|made| made.map(|server| history.show(client, server))))
+}
+
+fn config_of(state: &Mutex<AppState>) -> Answer<LerevarConfig> {
+    let state = state
+        .lock()
+        .map_err(|_| AdminProblem::local("App state lock poisoned"))?;
+    Ok(state.lerevar_config.clone())
+}
+
 #[tauri::command]
 pub fn list_co_admin_hosts(
     hosts: State<'_, SavedHosts>,
     state: State<'_, Mutex<AppState>>,
 ) -> Answer<Vec<SavedHost>> {
-    let config = state
-        .lock()
-        .map_err(|_| AdminProblem::local("App state lock poisoned"))?
-        .lerevar_config
-        .clone();
-    hosts.list(&config)
+    hosts.list(&config_of(&state)?)
 }
 
 /// The full address behind what somebody typed, to be shown before they enter
@@ -69,73 +83,125 @@ pub fn forget_co_admin_host(hosts: State<'_, SavedHosts>, host_id: String) -> An
 #[tauri::command]
 pub async fn get_co_admin_server(
     hosts: State<'_, SavedHosts>,
+    history: State<'_, UndoHistory>,
     host_id: String,
     address: String,
 ) -> Answer<ManagedServer> {
-    explained(hosts.read_server(&host_id, &address).await)
+    let client = hosts.client(&host_id, &address)?;
+    let read = hosts.read_server(&host_id, &address).await;
+    explained(read.map(|server| history.show(&client, server)))
 }
 
 #[tauri::command]
 pub async fn edit_co_admin_load_order(
     hosts: State<'_, SavedHosts>,
+    history: State<'_, UndoHistory>,
     host_id: String,
     address: String,
     seen: String,
     edit: LoadOrderEdit,
 ) -> Answer<EditedServer> {
-    explained(server::edit_server(&hosts.client(&host_id, &address)?, &seen, &edit).await)
+    let client = hosts.client(&host_id, &address)?;
+    explained(history.edit(&client, &seen, &edit).await)
 }
 
 #[tauri::command]
 pub async fn remove_co_admin_package(
     hosts: State<'_, SavedHosts>,
+    history: State<'_, UndoHistory>,
     host_id: String,
     address: String,
     package: String,
     staged_at: Option<String>,
 ) -> Answer<Made> {
     let client = hosts.client(&host_id, &address)?;
-    explained_after(server::remove_package(&client, &package, staged_at.as_deref()).await)
+    explained_after(
+        history
+            .remove(&client, &package, staged_at.as_deref())
+            .await,
+    )
 }
 
+/// Applies nothing yet if that deletes mods which this computer cannot bring back, unless they
+/// are among those that the co-admin has `agreed` to lose.
 #[tauri::command]
 pub async fn apply_co_admin_changes(
     hosts: State<'_, SavedHosts>,
+    history: State<'_, UndoHistory>,
+    state: State<'_, Mutex<AppState>>,
     host_id: String,
     address: String,
     seen: String,
-) -> Answer<Made> {
-    explained_after(server::apply_changes_seen(&hosts.client(&host_id, &address)?, &seen).await)
+    agreed: Vec<String>,
+) -> Answer<ApplyAnswer> {
+    let client = hosts.client(&host_id, &address)?;
+    let config = config_of(&state)?;
+    let joined = hosts.joined_at(&config, &host_id, &address)?;
+    let answer = history
+        .apply(&client, &seen, joined.as_ref(), &agreed)
+        .await;
+    explained(answer.map(|answer| ApplyAnswer {
+        made: answer.made.map(explained),
+        ..answer
+    }))
 }
 
 #[tauri::command]
 pub async fn discard_co_admin_changes(
     hosts: State<'_, SavedHosts>,
+    history: State<'_, UndoHistory>,
     host_id: String,
     address: String,
     seen: String,
 ) -> Answer<Made> {
-    explained_after(server::discard_changes_seen(&hosts.client(&host_id, &address)?, &seen).await)
+    let client = hosts.client(&host_id, &address)?;
+    explained_after(history.discard(&client, &seen).await)
+}
+
+/// Takes back the change that the page shows as the last one. Files that have to be sent for
+/// it are an upload like any other, with `upload_id`.
+#[tauri::command]
+pub async fn undo_co_admin_change(
+    app: AppHandle,
+    history: State<'_, UndoHistory>,
+    uploads: State<'_, AdminUploads>,
+    host_id: String,
+    address: String,
+    step: String,
+    upload_id: String,
+) -> Answer<Made> {
+    let client = app.state::<SavedHosts>().client(&host_id, &address)?;
+    let sink = Arc::new(TauriEventSink::new(app));
+    explained_after(
+        history
+            .undo(&client, &step, &uploads, sink, &upload_id)
+            .await,
+    )
 }
 
 #[tauri::command]
 pub async fn restart_co_admin_game_server(
     hosts: State<'_, SavedHosts>,
+    history: State<'_, UndoHistory>,
     host_id: String,
     address: String,
 ) -> Answer<Made> {
-    explained_after(server::restart_server(&hosts.client(&host_id, &address)?).await)
+    let client = hosts.client(&host_id, &address)?;
+    explained_with(&history, &client, server::restart_server(&client).await)
 }
 
 /// An empty `page` removes the link.
 #[tauri::command]
 pub async fn set_co_admin_download_page(
     hosts: State<'_, SavedHosts>,
+    history: State<'_, UndoHistory>,
     host_id: String,
     address: String,
     page: String,
 ) -> Answer<Made> {
-    explained_after(server::set_download_page(&hosts.client(&host_id, &address)?, &page).await)
+    let client = hosts.client(&host_id, &address)?;
+    let set = server::set_download_page(&client, &page).await;
+    explained_with(&history, &client, set)
 }
 
 #[tauri::command]
@@ -238,12 +304,11 @@ pub async fn upload_co_admin_archive(
     package_name: String,
 ) -> Answer<StagedPackage> {
     let client = app.state::<SavedHosts>().client(&host_id, &address)?;
-    let sink = Arc::new(TauriEventSink::new(app));
-    explained(
-        uploads
-            .upload(&client, sink, &upload_id, &path, &package_name)
-            .await,
-    )
+    let sink = Arc::new(TauriEventSink::new(app.clone()));
+    let sent = uploads
+        .upload(&client, sink, &upload_id, &path, &package_name)
+        .await;
+    explained(sent.inspect(|upload| app.state::<UndoHistory>().uploaded(&client, upload)))
 }
 
 #[tauri::command]

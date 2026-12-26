@@ -38,7 +38,8 @@
 //!
 //! **Two co-admins at once.** The load order is posted whole, and an apply or a
 //! discard takes whatever is staged. A caller that says which state it read
-//! ([`EXPECTED_REVISION_HEADER`]) gets a `412` when that state is gone.
+//! ([`EXPECTED_REVISION_HEADER`]) gets a `412` when that state is gone. One that names only
+//! the last apply ([`EXPECTED_APPLY_HEADER`]) gets it after another one.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -60,10 +61,12 @@ use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
+use crate::admin::apply::last_apply;
 use crate::admin::staging::{
     available_package_names, clear_staging, clear_unrecorded, data_package_names, load_pending,
-    save_pending, staged_archive_path, staged_package_dir, staging_dir, uploads_dir,
+    save_pending, says_the_same, staged_archive_path, staged_package_dir, staging_dir, uploads_dir,
     validate_pending_load_order, validate_staged_package_name,
 };
 use crate::admin::upload::not_applied_bytes;
@@ -71,11 +74,12 @@ use crate::admin::{
     admins_file_path, build_admin_status, current_revision, execute_apply,
     instance_name_for_rebuild, read_admins, read_load_order, read_pending, role_grants,
     stage_uploaded_archive, ApplyPlan, Capability, NotStaged, UploadLimits, ADMIN_APPLY_EVENT,
-    ADMIN_DOWNLOAD_PAGE_EVENT, ADMIN_REQUEST_EVENT, ADMIN_RESTART_EVENT, EXPECTED_REVISION_HEADER,
+    ADMIN_DOWNLOAD_PAGE_EVENT, ADMIN_REQUEST_EVENT, ADMIN_RESTART_EVENT, APPLY_ID_HEADER,
+    EXPECTED_APPLY_HEADER, EXPECTED_REVISION_HEADER,
 };
 use crate::disk_room::{is_full, NoRoom, LOOK_EVERY};
 use crate::game_server::{self, StartError};
-use crate::instance_data::LoadOrder;
+use crate::instance_data::{load_load_order, LoadOrder};
 use crate::lerevar_server::state::ServerContext;
 use crate::process_manager::ProcessRole;
 use crate::reporter::emit_event;
@@ -195,6 +199,13 @@ pub fn router(ctx: Arc<ServerContext>) -> Router {
                     Capability::Stage,
                     require_capability,
                 )),
+        )
+        .route(
+            "/admin/packages/{name}/keep",
+            post(keep_package).route_layer(middleware::from_fn_with_state(
+                Capability::Stage,
+                require_capability,
+            )),
         )
         .layer(middleware::from_fn_with_state(ctx.clone(), authenticate))
         .with_state(ctx)
@@ -389,6 +400,17 @@ fn pending_response(data_dir: &Path) -> Response {
 /// two co-admins do not undo each other's work unseen. Call it with the write
 /// lock held. A caller that names no state is taken as it comes.
 fn refuse_outdated(headers: &HeaderMap, data_dir: &Path) -> Result<(), (StatusCode, String)> {
+    if let Some(expected) = headers.get(EXPECTED_APPLY_HEADER) {
+        let last = last_apply(data_dir).unwrap_or_default();
+        if expected.as_bytes() != last.as_bytes() {
+            return Err((
+                StatusCode::PRECONDITION_FAILED,
+                "Something else has been applied since you last read what is on the server. \
+                 Nothing was done. Read it again first"
+                    .to_string(),
+            ));
+        }
+    }
     let Some(expected) = headers.get(EXPECTED_REVISION_HEADER) else {
         return Ok(());
     };
@@ -568,7 +590,7 @@ async fn upload_package(
 ) -> Response {
     let mut pieces = body.into_data_stream();
     match receive_upload(&ctx, &name, &headers, &mut pieces).await {
-        Ok(upload) => stage_received(ctx, identity, upload).await,
+        Ok(upload) => stage_received(ctx, identity, &headers, upload).await,
         Err(refused) => {
             tokio::spawn(let_the_sender_read(pieces));
             refused.into_response()
@@ -633,6 +655,7 @@ async fn receive_upload(
 async fn stage_received(
     ctx: Arc<ServerContext>,
     identity: AdminIdentity,
+    headers: &HeaderMap,
     upload: Upload,
 ) -> Response {
     // Serialized with every other admin write: two uploads landing at once
@@ -641,6 +664,10 @@ async fn stage_received(
         Ok(guard) => guard,
         Err((status, message)) => return error_response(status, message),
     };
+    // Now, since others may do much while an upload arrives.
+    if let Err((status, message)) = refuse_outdated(headers, &upload.hosted.data_dir) {
+        return error_response(status, message);
+    }
 
     let limits = ctx.upload_limits;
     let staged = blocking(move || -> Result<_, AdminError> {
@@ -702,7 +729,7 @@ impl ReceivedArchive {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        let name = format!("{}.part", uuid::Uuid::new_v4());
+        let name = format!("{}.part", Uuid::new_v4());
         let path = dir.join(&name);
         // Before there is a file.
         arriving().insert(name);
@@ -879,6 +906,58 @@ async fn delete_package(
     }
 }
 
+/// `POST /admin/packages/{name}/keep` — takes back that a package in `data/` is marked for
+/// removal, and leaves everything else that is staged as it is.
+async fn keep_package(
+    State(ctx): State<Arc<ServerContext>>,
+    AxumPath(name): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let hosted = match hosted_instance(&ctx) {
+        Ok(hosted) => hosted,
+        Err((status, message)) => return error_response(status, message),
+    };
+
+    let _guard = match write_lock(&ctx).await {
+        Ok(guard) => guard,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) = refuse_outdated(&headers, &hosted.data_dir) {
+        return error_response(status, message);
+    }
+
+    let (data_dir, target) = (hosted.data_dir.clone(), name.clone());
+    let kept = blocking(move || -> Result<bool, AdminError> {
+        let mut pending = load_pending(&data_dir)?;
+        let is_there = |name: &String| data_dir.join(name).is_dir();
+        let mut marked = pending.removals.iter();
+        if marked.any(|name| name.eq_ignore_ascii_case(&target) && !is_there(name)) {
+            return Err(AdminError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "An apply that stopped halfway has already deleted {target}. Apply again to \
+                     finish it."
+                ),
+            ));
+        }
+        let was_marked = pending.unmark_removal(&target);
+        if was_marked {
+            save_pending(&data_dir, &pending)?;
+        }
+        Ok(was_marked)
+    })
+    .await;
+
+    match kept {
+        Ok(true) => pending_response(&hosted.data_dir),
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            format!("\"{name}\" is not marked for removal"),
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
 async fn get_load_order(State(ctx): State<Arc<ServerContext>>) -> Response {
     let hosted = match hosted_instance(&ctx) {
         Ok(hosted) => hosted,
@@ -921,7 +1000,8 @@ async fn set_load_order(
         let mut pending = load_pending(&data_dir)?;
         let available = available_package_names(&data_dir, &pending)?;
         validate_pending_load_order(&load_order, &available).map_err(AdminError::bad_request)?;
-        pending.load_order = Some(load_order);
+        let changes_nothing = says_the_same(&load_order, &load_load_order(&data_dir)?);
+        pending.load_order = (!changes_nothing).then_some(load_order);
         save_pending(&data_dir, &pending)?;
         Ok(())
     })
@@ -1080,6 +1160,11 @@ async fn apply(
         Err((status, message)) => return error_response(status, message),
     };
 
+    let given = headers.get(APPLY_ID_HEADER).and_then(|id| id.to_str().ok());
+    let apply_id = given
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .unwrap_or_else(Uuid::new_v4)
+        .to_string();
     let instance_id = hosted.instance_id.clone();
     let instance_root = hosted.instance_root.clone();
     let data_dir = hosted.data_dir.clone();
@@ -1092,6 +1177,7 @@ async fn apply(
             &instance_name,
             &instance_root,
             &data_dir,
+            &apply_id,
         )?)
     })
     .await;
@@ -1337,7 +1423,7 @@ mod tests {
 
     impl Uploads {
         fn new() -> Self {
-            let name = format!("lerevar-uploads-{}", uuid::Uuid::new_v4());
+            let name = format!("lerevar-uploads-{}", Uuid::new_v4());
             let folder = Self(std::env::temp_dir().join(name));
             std::fs::create_dir_all(uploads_dir(&folder.0)).unwrap();
             folder

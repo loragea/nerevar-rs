@@ -923,8 +923,8 @@ A host with one server opens on that server's page. With
 and has a button that copies the address for players.
 
 On a server's page a co-admin sees whether the game server runs and with which mod
-list, uploads archives, edits the load order, applies or throws away what is staged,
-restarts the game server, sets the TES3MP download page, and [changes the name, the
+list, uploads archives, edits the load order, applies or throws away what is staged, takes
+back what they changed, restarts the game server, sets the TES3MP download page, and [changes the name, the
 player limit, the password and whether TES3MP's server browser shows the
 server](#changing-the-settings-of-a-server).
 The page says when a restart is due for a change to count.
@@ -956,11 +956,15 @@ deleting it for good are on the list. Removing and deleting ask for the server's
 
 Three things to know:
 
-- A package that is marked for removal comes back only by throwing away
-  everything that is staged.
+- **Undo** is the app's, which remembers what it has changed since it was opened. The host
+  keeps no history. The mods that an apply deletes are gone from it, and come back when the
+  app sends them again. It has them if that co-admin had synced the server on the same
+  computer, and otherwise asks before it applies. Until Lerevar is closed, those old files
+  take up room there. An apply can be taken back until somebody else has applied something,
+  or has changed the mods on the host itself.
 - The page works with a host older than itself, and leaves out what that host cannot
-  do. Such a host cannot refuse a change that is based on an outdated state either, so
-  the app looks once more right before it sends one.
+  do, or says so when it is asked for. Such a host cannot refuse a change that is based
+  on an outdated state either, so the app looks once more right before it sends one.
 - A forgotten token is forgotten for all servers of the host.
 
 ### Using a token
@@ -1052,6 +1056,11 @@ curl -X POST -H "$A" -H 'Content-Type: application/json' \
      --data @proposed.json "$H/admin/load-order"
 ```
 
+An order that says the same as the one on disk is not a change, and nothing waits for it.
+The answer to the `GET` also has `packageChecksums`, one for the files of each package that
+players get, and `lastApply`, the id of the last apply. Both show whether somebody has changed
+something since. An apply can bring its id, a UUID, in an `X-Lerevar-Apply-Id` header.
+
 **Two co-admins at once.** The order is posted whole, so a second one would
 undo the first. `GET /admin/load-order` therefore also answers with a
 `revision`, which names the order on disk and everything staged as they were
@@ -1061,12 +1070,25 @@ then. Send it back in an `X-Lerevar-Expected-Revision` header with
 if somebody has changed them since. The app does this; without the header a
 request is taken as it comes.
 
+What others only stage may be no reason to stop. An `X-Lerevar-Expected-Apply` header
+with the `lastApply` of the `GET`, or with nothing in it if that is `null`, is refused in
+the same way, and only after another apply. Those routes take it, and so do uploads and `keep`. An upload is checked when all
+of it has arrived.
+
 **Remove a package.** A staged upload is dropped outright; a package in `data/`
 is *marked*, and apply is what deletes it. `404` if it is neither.
 
 ```
 curl -X DELETE -H "$A" "$H/admin/packages/Old%20Mod"
 ```
+
+To keep one that is marked, and leave the rest of what is staged as it is:
+
+```
+curl -X POST -H "$A" "$H/admin/packages/Old%20Mod/keep"
+```
+
+`409` if an apply that stopped halfway has deleted it already. Another apply finishes that one.
 
 **Apply, or throw it away.**
 
@@ -1077,8 +1099,10 @@ curl -X POST -H "$A" "$H/admin/discard"    # clears staging and the pending set
 
 Apply is serialized: a second one while the first is running is a `409`.
 Applying with nothing pending is a `200` that still rebuilds — that is how you
-regenerate a manifest after changing files on the host by hand. Players pick
-the new manifest up on their next sync.
+regenerate a manifest after changing files on the host by hand. Do it right away:
+until then no co-admin can see the change, and one who replaces the mod, or takes
+back an earlier change to it, deletes yours. Players pick the new manifest up on
+their next sync.
 
 **Apply does not restart TES3MP.** The dedicated server reads its plugin list
 once, at start, so after an apply the running game server is still enforcing

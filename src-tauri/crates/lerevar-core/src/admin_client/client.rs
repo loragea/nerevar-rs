@@ -27,7 +27,7 @@ use serde::de::DeserializeOwned;
 
 use super::host_text::host_words;
 use super::problem::{AdminProblem, AdminProblemKind};
-use crate::admin::EXPECTED_REVISION_HEADER;
+use crate::admin::{APPLY_ID_HEADER, EXPECTED_APPLY_HEADER, EXPECTED_REVISION_HEADER};
 use crate::sync_client::{base_url, root_cause};
 
 /// Longer than the load order of any mod list, and short enough to hold.
@@ -73,6 +73,7 @@ pub struct AdminClient {
     token: String,
     http: reqwest::Client,
     has_time_limits: bool,
+    expected_apply: Option<String>,
 }
 
 /// One answer from the host: what it said, and how it said it.
@@ -167,7 +168,20 @@ impl AdminClient {
                 .build()
                 .map_err(|error| format!("Failed to build the HTTP client: {error}"))?,
             has_time_limits: false,
+            expected_apply: None,
         })
+    }
+
+    /// The same host, which refuses what this asks for once its last apply is another one than
+    /// `apply`, or once there is one at all. An older host does all of it.
+    pub(super) fn only_after(&self, apply: Option<String>) -> Self {
+        Self {
+            base: self.base.clone(),
+            token: self.token.clone(),
+            http: self.http.clone(),
+            has_time_limits: self.has_time_limits,
+            expected_apply: Some(apply.unwrap_or_default()),
+        }
     }
 
     /// Gives up on a request when the host must be done with it, so that a page
@@ -237,6 +251,13 @@ impl AdminClient {
         takes: Takes,
     ) -> Result<Response, AdminProblem> {
         let request = self.limited(self.http.post(self.url(path)), takes);
+        self.send(expecting(request, revision)).await
+    }
+
+    /// Has the host apply what is staged, as the apply `id`, a UUID.
+    pub async fn apply(&self, revision: Option<&str>, id: &str) -> Result<Response, AdminProblem> {
+        let request = self.limited(self.http.post(self.url("/admin/apply")), Takes::Copying);
+        let request = request.header(APPLY_ID_HEADER, id);
         self.send(expecting(request, revision)).await
     }
 
@@ -314,6 +335,10 @@ impl AdminClient {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<Response, AdminProblem> {
+        let request = match &self.expected_apply {
+            Some(apply) => request.header(EXPECTED_APPLY_HEADER, apply),
+            None => request,
+        };
         let mut reply = request
             .bearer_auth(&self.token)
             .send()

@@ -154,6 +154,14 @@ impl PendingChanges {
         self.staged.sort_by(|a, b| a.name.cmp(&b.name));
     }
 
+    /// Takes a mark of [`Self::mark_removal`] back, and returns whether there was one.
+    pub fn unmark_removal(&mut self, name: &str) -> bool {
+        let marked = self.removals.len();
+        self.removals
+            .retain(|existing| !existing.eq_ignore_ascii_case(name));
+        self.removals.len() < marked
+    }
+
     /// Marks an existing `data/` package for deletion at apply.
     pub fn mark_removal(&mut self, name: &str) {
         let marked = |existing: &String| existing.eq_ignore_ascii_case(name);
@@ -385,6 +393,19 @@ pub fn validate_pending_load_order(
     }
 
     Ok(())
+}
+
+/// Whether two load orders mean the same, whatever numbers their priorities are.
+pub fn says_the_same(one: &LoadOrder, other: &LoadOrder) -> bool {
+    let in_order = |order: &LoadOrder| {
+        let mut order = order.clone();
+        order.entries.sort_by_key(|entry| entry.priority);
+        for entry in &mut order.entries {
+            entry.priority = 0;
+        }
+        order
+    };
+    in_order(one) == in_order(other)
 }
 
 /// The package names an apply would leave in `data/`: what is there now, plus

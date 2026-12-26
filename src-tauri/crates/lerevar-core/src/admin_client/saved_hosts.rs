@@ -416,6 +416,29 @@ impl SavedHosts {
             .ok_or_else(|| AdminProblem::local("This host is not saved any more."))
     }
 
+    /// The server at `address` as this player has joined it, if they have.
+    pub fn joined_at(
+        &self,
+        config: &LerevarConfig,
+        id: &str,
+        address: &str,
+    ) -> Result<Option<InstanceConfig>, AdminProblem> {
+        let own = self.host(id)?.host_address();
+        let name = name_at(&own, address).ok_or_else(|| not_there(address))?;
+        let hosts = self.list(config)?;
+        let mut joined = hosts
+            .iter()
+            .filter(|host| host.id == id)
+            .flat_map(|host| &host.joined);
+        let joined = joined.find(|joined| joined.server == name);
+        let mut instances = config.synced_instances.iter().flatten();
+        Ok(joined.and_then(|joined| {
+            instances
+                .find(|instance| instance.id == joined.instance_id)
+                .cloned()
+        }))
+    }
+
     /// Reads the server at `address`, and keeps the first one's name for the list.
     pub async fn read_server(
         &self,
