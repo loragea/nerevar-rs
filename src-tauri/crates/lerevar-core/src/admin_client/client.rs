@@ -27,7 +27,7 @@ use serde::de::DeserializeOwned;
 
 use super::host_text::host_words;
 use super::problem::{AdminProblem, AdminProblemKind};
-use crate::admin::{APPLY_ID_HEADER, EXPECTED_REVISION_HEADER};
+use crate::admin::{APPLY_ID_HEADER, EXPECTED_APPLY_HEADER, EXPECTED_REVISION_HEADER};
 use crate::sync_client::{base_url, root_cause};
 
 /// Longer than the load order of any mod list, and short enough to hold.
@@ -73,6 +73,7 @@ pub struct AdminClient {
     token: String,
     http: reqwest::Client,
     has_time_limits: bool,
+    expected_apply: Option<String>,
 }
 
 /// One answer from the host: what it said, and how it said it.
@@ -167,7 +168,20 @@ impl AdminClient {
                 .build()
                 .map_err(|error| format!("Failed to build the HTTP client: {error}"))?,
             has_time_limits: false,
+            expected_apply: None,
         })
+    }
+
+    /// The same host, which refuses what this asks for once its last apply is another one than
+    /// `apply`. Without one, or from a host that names none, it does all of it.
+    pub(super) fn only_after(&self, apply: Option<String>) -> Self {
+        Self {
+            base: self.base.clone(),
+            token: self.token.clone(),
+            http: self.http.clone(),
+            has_time_limits: self.has_time_limits,
+            expected_apply: apply,
+        }
     }
 
     /// Gives up on a request when the host must be done with it, so that a page
@@ -321,6 +335,10 @@ impl AdminClient {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<Response, AdminProblem> {
+        let request = match &self.expected_apply {
+            Some(apply) => request.header(EXPECTED_APPLY_HEADER, apply),
+            None => request,
+        };
         let mut reply = request
             .bearer_auth(&self.token)
             .send()

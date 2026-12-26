@@ -38,7 +38,8 @@
 //!
 //! **Two co-admins at once.** The load order is posted whole, and an apply or a
 //! discard takes whatever is staged. A caller that says which state it read
-//! ([`EXPECTED_REVISION_HEADER`]) gets a `412` when that state is gone.
+//! ([`EXPECTED_REVISION_HEADER`]) gets a `412` when that state is gone. One that names only
+//! the last apply ([`EXPECTED_APPLY_HEADER`]) gets it after another one.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -62,6 +63,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
+use crate::admin::apply::last_apply;
 use crate::admin::staging::{
     available_package_names, clear_staging, clear_unrecorded, data_package_names, load_pending,
     save_pending, says_the_same, staged_archive_path, staged_package_dir, staging_dir, uploads_dir,
@@ -73,7 +75,7 @@ use crate::admin::{
     instance_name_for_rebuild, read_admins, read_load_order, read_pending, role_grants,
     stage_uploaded_archive, ApplyPlan, Capability, NotStaged, UploadLimits, ADMIN_APPLY_EVENT,
     ADMIN_DOWNLOAD_PAGE_EVENT, ADMIN_REQUEST_EVENT, ADMIN_RESTART_EVENT, APPLY_ID_HEADER,
-    EXPECTED_REVISION_HEADER,
+    EXPECTED_APPLY_HEADER, EXPECTED_REVISION_HEADER,
 };
 use crate::disk_room::{is_full, NoRoom, LOOK_EVERY};
 use crate::game_server::{self, StartError};
@@ -398,6 +400,17 @@ fn pending_response(data_dir: &Path) -> Response {
 /// two co-admins do not undo each other's work unseen. Call it with the write
 /// lock held. A caller that names no state is taken as it comes.
 fn refuse_outdated(headers: &HeaderMap, data_dir: &Path) -> Result<(), (StatusCode, String)> {
+    if let Some(expected) = headers.get(EXPECTED_APPLY_HEADER) {
+        let last = last_apply(data_dir).unwrap_or_default();
+        if expected.as_bytes() != last.as_bytes() {
+            return Err((
+                StatusCode::PRECONDITION_FAILED,
+                "Something else has been applied since you last read what is on the server. \
+                 Nothing was done. Read it again first"
+                    .to_string(),
+            ));
+        }
+    }
     let Some(expected) = headers.get(EXPECTED_REVISION_HEADER) else {
         return Ok(());
     };
@@ -577,7 +590,7 @@ async fn upload_package(
 ) -> Response {
     let mut pieces = body.into_data_stream();
     match receive_upload(&ctx, &name, &headers, &mut pieces).await {
-        Ok(upload) => stage_received(ctx, identity, upload).await,
+        Ok(upload) => stage_received(ctx, identity, &headers, upload).await,
         Err(refused) => {
             tokio::spawn(let_the_sender_read(pieces));
             refused.into_response()
@@ -642,6 +655,7 @@ async fn receive_upload(
 async fn stage_received(
     ctx: Arc<ServerContext>,
     identity: AdminIdentity,
+    headers: &HeaderMap,
     upload: Upload,
 ) -> Response {
     // Serialized with every other admin write: two uploads landing at once
@@ -650,6 +664,10 @@ async fn stage_received(
         Ok(guard) => guard,
         Err((status, message)) => return error_response(status, message),
     };
+    // Now, since others may do much while an upload arrives.
+    if let Err((status, message)) = refuse_outdated(headers, &upload.hosted.data_dir) {
+        return error_response(status, message);
+    }
 
     let limits = ctx.upload_limits;
     let staged = blocking(move || -> Result<_, AdminError> {

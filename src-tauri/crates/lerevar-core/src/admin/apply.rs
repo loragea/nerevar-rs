@@ -222,7 +222,7 @@ fn last_apply_path(data_dir: &Path) -> PathBuf {
 
 /// The id of the last apply. An app that keeps the id of its own can tell by it whether
 /// somebody else has applied something since.
-pub(super) fn last_apply(data_dir: &Path) -> Option<String> {
+pub(crate) fn last_apply(data_dir: &Path) -> Option<String> {
     std::fs::read_to_string(last_apply_path(data_dir)).ok()
 }
 

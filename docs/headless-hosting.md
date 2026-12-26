@@ -1070,6 +1070,11 @@ then. Send it back in an `X-Lerevar-Expected-Revision` header with
 if somebody has changed them since. The app does this; without the header a
 request is taken as it comes.
 
+What others only stage may be no reason to stop. An `X-Lerevar-Expected-Apply` header
+with the `lastApply` of the `GET` is refused in the same way, and only after another
+apply. Those routes take it, and so do uploads and `keep`. An upload is checked when all
+of it has arrived.
+
 **Remove a package.** A staged upload is dropped outright; a package in `data/`
 is *marked*, and apply is what deletes it. `404` if it is neither.
 

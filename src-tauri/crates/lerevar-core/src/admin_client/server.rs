@@ -7,7 +7,7 @@
 //! has changed, and an apply or a discard, which would take their changes
 //! along, is refused.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -229,16 +229,22 @@ pub struct ManagedServer {
 pub(super) struct Published {
     /// [`AdminLoadOrder::last_apply`].
     pub(super) by: Option<String>,
-    /// A digest. A host may also change without an apply, by hand.
-    what: String,
+    /// A digest of the load order. A host may also change without an apply, by hand.
+    order: String,
+    /// The checksum of each package on the server. Of one that is off, the host tells none.
+    pub(super) packages: BTreeMap<String, Option<String>>,
 }
 
 impl Published {
     fn of(load_order: &AdminLoadOrder) -> Self {
-        let what = (&load_order.current, &load_order.package_checksums);
+        let there = load_order.current.entries.iter();
+        let checksums = load_order.package_checksums.iter();
+        let without = there.map(|entry| (entry.relative_dir.clone(), None));
+        let with = checksums.map(|(package, sum)| (package.clone(), Some(sum.clone())));
         Self {
             by: load_order.last_apply.clone(),
-            what: digest(&serde_json::to_vec(&what).unwrap_or_default()),
+            order: digest(&serde_json::to_vec(&load_order.current).unwrap_or_default()),
+            packages: without.chain(with).collect(),
         }
     }
 }

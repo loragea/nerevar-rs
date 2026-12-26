@@ -4,7 +4,9 @@ mod co_admin_host;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use co_admin_host::{write, zip, CoAdminHost};
 use lerevar_core::admin::{
@@ -17,7 +19,7 @@ use lerevar_core::admin_client::undo::{ApplyAnswer, UndoHistory, UndoableChange}
 use lerevar_core::admin_client::{AdminClient, AdminProblem, AdminProblemKind, AdminUploads};
 use lerevar_core::data::{InstanceConfig, LerevarConfig};
 use lerevar_core::instance_data::{build_manifest, load_load_order, LoadOrder};
-use lerevar_core::reporter::{CollectingEventSink, NullEventSink};
+use lerevar_core::reporter::{CollectingEventSink, EventSink, NullEventSink};
 use lerevar_core::runtime::TrustedRuntimeRepos;
 use lerevar_core::sync_client::{sync_if_needed, SyncCoordinator};
 
@@ -216,6 +218,23 @@ fn uploaded_by_bo(host: &CoAdminHost, package: &str) {
     );
 }
 
+/// What somebody has changed with an editor, and `list` says whether the host has made the
+/// list for the players again since, as it does whenever it starts.
+fn changed_on_the_host(host: &CoAdminHost, file: &str, list: bool) {
+    write(&host.data_dir.join(file), BOS);
+    if list {
+        let root = host.data_dir.parent().unwrap();
+        let order = load_load_order(&host.data_dir).unwrap();
+        let (id, name) = ("co-admin-instance", "Friday Server");
+        build_manifest(id, name, root, &host.data_dir, &order, &mut None).unwrap();
+    }
+}
+
+/// Lets an apply go on that waits for it as [`SLOW`].
+static HAS_LOOKED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// For [`in_front_of`]: the host's own answer, and late.
+const SLOW: (bool, u16) = (true, 200);
+
 /// Something in front of `host` that answers as `instead` says, for the paths it names. The
 /// host gets the request all the same where that is `true`.
 async fn in_front_of(host: &CoAdminHost, instead: fn(&str) -> Option<(bool, u16)>) -> String {
@@ -225,6 +244,7 @@ async fn in_front_of(host: &CoAdminHost, instead: fn(&str) -> Option<(bool, u16)
     let behind = host.address.clone();
     let proxy = move |request: Request| async move {
         let instead = instead(request.uri().path());
+        let is_slow = instead == Some(SLOW);
         let instead =
             instead.map(|(passes, code)| (passes, reqwest::StatusCode::from_u16(code).unwrap()));
         if let Some((false, code)) = instead {
@@ -239,9 +259,12 @@ async fn in_front_of(host: &CoAdminHost, instead: fn(&str) -> Option<(bool, u16)
             .headers(headers)
             .body(body);
         let reply = reply.send().await.unwrap();
+        if is_slow {
+            HAS_LOOKED.notified().await;
+        }
         match instead {
-            Some((_, code)) => code.into_response(),
-            None => (reply.status(), reply.bytes().await.unwrap()).into_response(),
+            Some((_, code)) if !is_slow => code.into_response(),
+            _ => (reply.status(), reply.bytes().await.unwrap()).into_response(),
         }
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -562,17 +585,11 @@ async fn an_apply_can_be_taken_back_until_the_mods_are_changed_on_the_host_itsel
     app.sync().await;
     app.remove("ModA").await;
     let step = app.apply().await.undo;
-    let make_list = || {
-        let root = host.data_dir.parent().unwrap();
-        let order = load_load_order(&host.data_dir).unwrap();
-        let (id, name) = ("co-admin-instance", "Friday Server");
-        build_manifest(id, name, root, &host.data_dir, &order, &mut None).unwrap();
-    };
-    make_list();
+    // No mod is in there.
+    changed_on_the_host(&host, "readme.txt", true);
     assert_eq!(app.look().await.undo, step);
     app.turn_off("ModC").await;
-    write(&host.data_dir.join("ModB/by-hand.esp"), BOS);
-    make_list();
+    changed_on_the_host(&host, "ModB/by-hand.esp", true);
     let page = app.undo().await;
     assert_eq!(page.changes.disabled, Vec::<String>::new());
     assert_eq!(page.undo, None);
@@ -775,4 +792,148 @@ async fn the_old_files_of_the_last_five_applies_are_kept() {
         page = app.undo().await;
     }
     assert_eq!(page.undo, None);
+}
+
+/// Does the same as [`uploaded_by_bo`] and [`applied_by_bo`] while an old file is sent.
+struct BoIsFaster(Arc<CoAdminHost>, AtomicBool);
+
+impl EventSink for BoIsFaster {
+    fn emit(&self, _: &'static str, payload: serde_json::Value) {
+        if payload["step"] == "sending" && !self.1.swap(true, Ordering::SeqCst) {
+            uploaded_by_bo(&self.0, "ModB");
+            applied_by_bo(&self.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_goes_over_what_somebody_else_applies_while_old_files_are_sent() {
+    let host = Arc::new(CoAdminHost::start(THREE).await);
+    let app = App::of(&host);
+    app.sync().await;
+    app.upload("ModB", &["ModB/mine.esp"]).await;
+    let step = app.apply().await.undo.unwrap();
+    let sink = Arc::new(BoIsFaster(host.clone(), AtomicBool::new(false)));
+    let undone = app
+        .history
+        .undo(&app.client, &step.id, &app.uploads, sink.clone(), "undo");
+    let problem = undone.await.unwrap_err();
+    assert!(sink.1.load(Ordering::SeqCst));
+    assert!(problem.message.contains("any more"), "{problem}");
+    assert!(load_pending(&host.data_dir).unwrap().is_empty());
+    assert_eq!(app.look().await.undo, None);
+}
+
+/// The next apply tells the players of it, whoever asks for that.
+#[tokio::test]
+async fn what_was_changed_on_the_host_itself_is_not_taken_for_ones_own_later() {
+    let turn = |package: &str, enabled| LoadOrderEdit::SetPackageEnabled {
+        package: package.to_string(),
+        enabled,
+    };
+    for was_off in [false, true] {
+        let host = CoAdminHost::start(THREE).await;
+        let app = App::of(&host);
+        app.sync().await;
+        app.upload("ModB", &["ModB/b.esp"]).await;
+        app.edit(turn("ModB", !was_off)).await;
+        app.apply().await;
+        changed_on_the_host(&host, "ModB/textures/by-hand.dds", false);
+        app.edit(turn("ModB", true)).await;
+        app.edit(turn("ModC", false)).await;
+        app.apply().await;
+        assert_eq!(app.undo().await.undo, None, "was off: {was_off}");
+    }
+
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    app.sync().await;
+    app.upload("ModB", &["ModB/b.esp"]).await;
+    app.apply().await;
+    std::fs::remove_dir_all(host.data_dir.join("ModB")).unwrap();
+    app.upload("New", &["New/new.esp"]).await;
+    app.apply().await;
+    assert_eq!(app.undo().await.undo, None);
+}
+
+/// Neither of the two can be told from the other before the next apply.
+#[tokio::test]
+async fn a_change_on_the_host_itself_is_not_taken_for_an_apply_that_failed() {
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    app.sync().await;
+    app.upload("ModB", &["ModB/b.esp"]).await;
+    let step = app.apply().await.undo.unwrap();
+    app.upload("New", &["New/new.esp"]).await;
+    let staged = staged_package_dir(&host.data_dir, "New");
+    std::fs::rename(staged, host.root.join("lost")).unwrap();
+    let problem = app.try_apply(&[]).await.unwrap_err();
+    assert_eq!(problem.kind, AdminProblemKind::HostFailed);
+    changed_on_the_host(&host, "ModB/textures/by-hand.dds", true);
+    assert_eq!(app.undo().await.undo, None);
+    let problem = app.undo_step(&step.id).await.unwrap_err();
+    assert!(problem.message.contains("any more"), "{problem}");
+
+    app.turn_off("ModC").await;
+    app.apply().await;
+    assert_eq!(app.undo().await.undo, None);
+}
+
+/// The page also looks by itself, now and then.
+#[tokio::test]
+async fn a_look_at_the_server_during_an_apply_loses_nothing() {
+    let host = CoAdminHost::start(THREE).await;
+    let slow = |path: &str| (path == "/admin/apply").then_some(SLOW);
+    let app = App::at(&host, &in_front_of(&host, slow).await);
+    app.sync().await;
+    app.remove("ModA").await;
+    HAS_LOOKED.notify_one();
+    let first = app.apply().await.undo;
+    app.turn_off("ModC").await;
+    let last_apply = || read_load_order(&host.data_dir).unwrap().last_apply;
+    let before = last_apply();
+    let look = async {
+        while last_apply() == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.look().await;
+        app.turn_off("ModB").await;
+        HAS_LOOKED.notify_one();
+    };
+    let applied = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(app.apply(), look).0
+    });
+    let page = applied.await.unwrap();
+    let edit = |package: &str| LoadOrderEdit::SetPackageEnabled {
+        package: package.to_string(),
+        enabled: false,
+    };
+    let edit = UndoableChange::Edit { edit: edit("ModB") };
+    assert_eq!(page.undo.unwrap().change, edit);
+    let page = app.undo().await;
+    let last = page.undo.unwrap().change;
+    assert!(matches!(last, UndoableChange::Apply { .. }), "{last:?}");
+    assert_eq!(app.undo().await.undo, first);
+}
+
+/// The host drops what had taken the apply back for the upload.
+#[tokio::test]
+async fn an_apply_can_be_taken_back_again_once_an_upload_in_its_place_is_gone() {
+    let host = CoAdminHost::start(THREE).await;
+    let app = App::of(&host);
+    app.sync().await;
+    app.remove("ModA").await;
+    app.upload("New", &["New/new.esp"]).await;
+    let step = app.apply().await.undo;
+    app.undo().await;
+    app.upload("New", &["New/two.esp"]).await;
+    assert_eq!(app.undo().await.undo, step);
+    assert_eq!(names(&app.undo().await), ["ModA", "ModB", "ModC"]);
+
+    app.upload("ModA", &["ModA/another.esp"]).await;
+    let page = app.look().await;
+    let staged_at = Some(page.changes.added[0].staged_at.as_str());
+    let page = app.history.remove(&app.client, "ModA", staged_at).await;
+    assert_eq!(page.unwrap().unwrap().undo, step);
+    assert_eq!(names(&app.undo().await), ["ModA", "ModB", "ModC"]);
 }

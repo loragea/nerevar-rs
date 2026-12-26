@@ -162,6 +162,11 @@ pub const EXPECTED_REVISION_HEADER: &str = "X-Lerevar-Expected-Revision";
 /// request without it.
 pub const APPLY_ID_HEADER: &str = "X-Lerevar-Apply-Id";
 
+/// Request header with the [`AdminLoadOrder::last_apply`] a change is based on. It is refused
+/// like one with [`EXPECTED_REVISION_HEADER`] after another apply, and not for what others
+/// have staged since.
+pub const EXPECTED_APPLY_HEADER: &str = "X-Lerevar-Expected-Apply";
+
 /// The revision `data_dir` is at.
 pub fn current_revision(data_dir: &Path) -> Result<String, String> {
     staging_revision(&load_load_order(data_dir)?, &load_pending(data_dir)?)

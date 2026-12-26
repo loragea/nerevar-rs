@@ -157,7 +157,7 @@ pub fn order_after_apply(
 
 /// Names to look up in any case. The lists come from the host and can be long,
 /// so nothing here searches one of them for each entry of another.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Names(HashSet<String>);
 
 impl Names {
