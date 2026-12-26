@@ -11,14 +11,14 @@ use std::time::Duration;
 use co_admin_host::{write, zip, CoAdminHost};
 use lerevar_core::admin::{
     clear_staging, execute_apply, load_pending, read_load_order, save_pending, staged_package_dir,
-    APPLY_ID_HEADER,
+    APPLY_ID_HEADER, EXPECTED_APPLY_HEADER,
 };
 use lerevar_core::admin_client::load_order::LoadOrderEdit;
 use lerevar_core::admin_client::server::{read_server, Made, ManagedServer};
 use lerevar_core::admin_client::undo::{ApplyAnswer, UndoHistory, UndoableChange};
 use lerevar_core::admin_client::{AdminClient, AdminProblem, AdminProblemKind, AdminUploads};
 use lerevar_core::data::{InstanceConfig, LerevarConfig};
-use lerevar_core::instance_data::{build_manifest, load_load_order, LoadOrder};
+use lerevar_core::instance_data::{build_manifest, load_load_order, save_load_order, LoadOrder};
 use lerevar_core::reporter::{CollectingEventSink, EventSink, NullEventSink};
 use lerevar_core::runtime::TrustedRuntimeRepos;
 use lerevar_core::sync_client::{sync_if_needed, SyncCoordinator};
@@ -90,12 +90,7 @@ impl<'a> App<'a> {
     }
 
     async fn turn_off(&self, package: &str) {
-        let package = package.to_string();
-        self.edit(LoadOrderEdit::SetPackageEnabled {
-            package,
-            enabled: false,
-        })
-        .await;
+        self.edit(turn(package, false)).await;
     }
 
     async fn remove(&self, package: &str) {
@@ -149,6 +144,11 @@ impl<'a> App<'a> {
     fn put_aside(&self) -> PathBuf {
         self.host.root.join("joined/data/.lerevar/undo")
     }
+}
+
+fn turn(package: &str, enabled: bool) -> LoadOrderEdit {
+    let package = package.to_string();
+    LoadOrderEdit::SetPackageEnabled { package, enabled }
 }
 
 fn move_first(package: &str) -> LoadOrderEdit {
@@ -340,11 +340,7 @@ async fn what_was_applied_comes_back_after_a_sync_too() {
     let second = state();
     app.upload("ModC", &["ModC/c.esp", "ModC/d.esp"]).await;
     // It is off, so that no player has it.
-    app.edit(LoadOrderEdit::SetPackageEnabled {
-        package: "ModC".to_string(),
-        enabled: true,
-    })
-    .await;
+    app.edit(turn("ModC", true)).await;
     app.undo().await;
     app.undo().await;
     app.remove("New").await;
@@ -613,12 +609,12 @@ async fn an_apply_that_failed_is_not_taken_for_somebody_elses() {
 
 /// By then the host has changed what players get, without an apply that it could name.
 #[tokio::test]
-async fn an_apply_that_failed_at_its_end_leaves_the_one_before_it() {
+async fn an_apply_that_failed_at_its_end_ends_the_undo_of_the_one_before_it() {
     let host = CoAdminHost::start(THREE).await;
     let app = App::of(&host);
     app.sync().await;
     app.remove("ModA").await;
-    let before = app.apply().await.undo;
+    app.apply().await;
     app.turn_off("ModC").await;
     let last_apply = host.data_dir.join(".lerevar/last-apply");
     let can_be_noted = |yes: bool| {
@@ -631,8 +627,10 @@ async fn an_apply_that_failed_at_its_end_leaves_the_one_before_it() {
     assert_eq!(problem.kind, AdminProblemKind::HostFailed);
     app.look().await;
     can_be_noted(true);
-    assert_eq!(app.apply().await.undo, before);
-    assert_eq!(names(&app.undo().await), ["ModA", "ModB", "ModC"]);
+    assert_eq!(app.apply().await.undo, None);
+    app.turn_off("ModB").await;
+    app.apply().await;
+    assert_eq!(app.undo().await.undo, None);
 }
 
 #[tokio::test]
@@ -827,36 +825,75 @@ async fn nothing_goes_over_what_somebody_else_applies_while_old_files_are_sent()
 /// The next apply tells the players of it, whoever asks for that.
 #[tokio::test]
 async fn what_was_changed_on_the_host_itself_is_not_taken_for_ones_own_later() {
-    let turn = |package: &str, enabled| LoadOrderEdit::SetPackageEnabled {
-        package: package.to_string(),
-        enabled,
+    let change = |host: &CoAdminHost| {
+        changed_on_the_host(host, "ModB/textures/by-hand.dds", false);
     };
-    for was_off in [false, true] {
+    let delete = |host: &CoAdminHost| {
+        std::fs::remove_dir_all(host.data_dir.join("ModB")).unwrap();
+    };
+    let bring = |host: &CoAdminHost| changed_on_the_host(host, "ModA/theirs.esp", false);
+    type ByHand = dyn Fn(&CoAdminHost);
+    let by_hand: [(&str, bool, &ByHand); 4] = [
+        ("changed", false, &change),
+        ("changed while it was off", true, &change),
+        ("deleted", false, &delete),
+        ("brought", false, &bring),
+    ];
+    for (what, is_off, by_hand) in by_hand {
         let host = CoAdminHost::start(THREE).await;
         let app = App::of(&host);
         app.sync().await;
+        app.remove("ModA").await;
         app.upload("ModB", &["ModB/b.esp"]).await;
-        app.edit(turn("ModB", !was_off)).await;
         app.apply().await;
-        changed_on_the_host(&host, "ModB/textures/by-hand.dds", false);
-        app.edit(turn("ModB", true)).await;
-        app.edit(turn("ModC", false)).await;
+        if is_off {
+            app.turn_off("ModB").await;
+            app.apply().await;
+        }
+        by_hand(&host);
+        if is_off {
+            app.edit(turn("ModB", true)).await;
+        }
+        // The host takes no load order while a mod is missing from it.
+        app.upload("New", &["New/new.esp"]).await;
         app.apply().await;
-        assert_eq!(app.undo().await.undo, None, "was off: {was_off}");
+        assert_eq!(app.undo().await.undo, None, "{what}");
     }
+}
 
+/// The host tells nothing of a mod that is off, so that it seems to change when it is turned on.
+#[tokio::test]
+async fn turning_a_new_mod_on_leaves_the_applies_before_it() {
     let host = CoAdminHost::start(THREE).await;
     let app = App::of(&host);
     app.sync().await;
-    app.upload("ModB", &["ModB/b.esp"]).await;
-    app.apply().await;
-    std::fs::remove_dir_all(host.data_dir.join("ModB")).unwrap();
     app.upload("New", &["New/new.esp"]).await;
+    app.turn_off("New").await;
+    let first = app.apply().await.undo;
+    app.edit(turn("New", true)).await;
     app.apply().await;
-    assert_eq!(app.undo().await.undo, None);
+    assert_eq!(app.undo().await.undo, first);
+    assert_eq!(names(&app.undo().await), ["ModA", "ModB", "ModC"]);
 }
 
-/// Neither of the two can be told from the other before the next apply.
+/// Also after the very first one, before which there is none to name.
+#[tokio::test]
+async fn the_host_refuses_what_is_based_on_an_earlier_apply() {
+    let host = CoAdminHost::start(THREE).await;
+    let http = reqwest::Client::new();
+    let discard = |expected: String| {
+        let request = http.post(format!("{}/admin/discard", host.address));
+        let request = request.header(EXPECTED_APPLY_HEADER, expected);
+        let reply = request.bearer_auth(&host.token).send();
+        async { reply.await.unwrap().status().as_u16() }
+    };
+    assert_eq!(discard(String::new()).await, 200);
+    applied_by_bo(&host);
+    assert_eq!(discard(String::new()).await, 412);
+    assert_eq!(discard("bo's".to_string()).await, 200);
+}
+
+/// Neither of the two can be told from the other.
 #[tokio::test]
 async fn a_change_on_the_host_itself_is_not_taken_for_an_apply_that_failed() {
     let host = CoAdminHost::start(THREE).await;
@@ -869,7 +906,10 @@ async fn a_change_on_the_host_itself_is_not_taken_for_an_apply_that_failed() {
     std::fs::rename(staged, host.root.join("lost")).unwrap();
     let problem = app.try_apply(&[]).await.unwrap_err();
     assert_eq!(problem.kind, AdminProblemKind::HostFailed);
-    changed_on_the_host(&host, "ModB/textures/by-hand.dds", true);
+    // No apply that follows would show it in a mod.
+    let mut order = load_load_order(&host.data_dir).unwrap();
+    order.entries[0].priority = 1_000;
+    save_load_order(&host.data_dir, &order).unwrap();
     assert_eq!(app.undo().await.undo, None);
     let problem = app.undo_step(&step.id).await.unwrap_err();
     assert!(problem.message.contains("any more"), "{problem}");
@@ -904,12 +944,8 @@ async fn a_look_at_the_server_during_an_apply_loses_nothing() {
         tokio::join!(app.apply(), look).0
     });
     let page = applied.await.unwrap();
-    let edit = |package: &str| LoadOrderEdit::SetPackageEnabled {
-        package: package.to_string(),
-        enabled: false,
-    };
-    let edit = UndoableChange::Edit { edit: edit("ModB") };
-    assert_eq!(page.undo.unwrap().change, edit);
+    let edit = turn("ModB", false);
+    assert_eq!(page.undo.unwrap().change, UndoableChange::Edit { edit });
     let page = app.undo().await;
     let last = page.undo.unwrap().change;
     assert!(matches!(last, UndoableChange::Apply { .. }), "{last:?}");

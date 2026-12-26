@@ -1071,8 +1071,8 @@ if somebody has changed them since. The app does this; without the header a
 request is taken as it comes.
 
 What others only stage may be no reason to stop. An `X-Lerevar-Expected-Apply` header
-with the `lastApply` of the `GET` is refused in the same way, and only after another
-apply. Those routes take it, and so do uploads and `keep`. An upload is checked when all
+with the `lastApply` of the `GET`, or with nothing in it if that is `null`, is refused in
+the same way, and only after another apply. Those routes take it, and so do uploads and `keep`. An upload is checked when all
 of it has arrived.
 
 **Remove a package.** A staged upload is dropped outright; a package in `data/`
@@ -1099,8 +1099,10 @@ curl -X POST -H "$A" "$H/admin/discard"    # clears staging and the pending set
 
 Apply is serialized: a second one while the first is running is a `409`.
 Applying with nothing pending is a `200` that still rebuilds — that is how you
-regenerate a manifest after changing files on the host by hand. Players pick
-the new manifest up on their next sync.
+regenerate a manifest after changing files on the host by hand. Do it right away:
+until then no co-admin can see the change, and one who replaces the mod, or takes
+back an earlier change to it, deletes yours. Players pick the new manifest up on
+their next sync.
 
 **Apply does not restart TES3MP.** The dedicated server reads its plugin list
 once, at start, so after an apply the running game server is still enforcing

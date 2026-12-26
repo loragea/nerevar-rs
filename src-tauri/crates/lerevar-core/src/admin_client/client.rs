@@ -173,14 +173,14 @@ impl AdminClient {
     }
 
     /// The same host, which refuses what this asks for once its last apply is another one than
-    /// `apply`. Without one, or from a host that names none, it does all of it.
+    /// `apply`, or once there is one at all. An older host does all of it.
     pub(super) fn only_after(&self, apply: Option<String>) -> Self {
         Self {
             base: self.base.clone(),
             token: self.token.clone(),
             http: self.http.clone(),
             has_time_limits: self.has_time_limits,
-            expected_apply: apply,
+            expected_apply: Some(apply.unwrap_or_default()),
         }
     }
 

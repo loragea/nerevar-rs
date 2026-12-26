@@ -254,18 +254,20 @@ impl History {
     /// Whether `now` has packages that somebody has changed on the host itself, by hand, and
     /// that `own`, an apply of this app, has only told to the players.
     fn is_changed_beside(&self, own: &Step, before: &Published, now: &Published) -> bool {
-        let is_other = |package: &str, sum: &String| match self.checksums.get(package) {
-            Some(known) => known != sum,
-            None => self.applied.iter().any(|step| step.touches(package)),
-        };
-        let mut packages = now.packages.iter();
-        let is_changed = packages.any(|(package, sum)| {
-            let is_other = sum.as_ref().is_some_and(|sum| is_other(package, sum));
-            is_other && !own.touches(package)
-        });
-        let mut packages = before.packages.keys();
-        let is_there = |package: &String| now.packages.contains_key(package);
-        is_changed || packages.any(|package| !is_there(package) && !own.touches(package))
+        let untouched = |package: &&String| !own.touches(package);
+        let were_there = before.packages.keys().filter(untouched);
+        if !were_there.eq(now.packages.keys().filter(untouched)) {
+            return true;
+        }
+        let mut packages = now
+            .packages
+            .iter()
+            .filter(|(package, _)| untouched(package));
+        packages.any(|(package, sum)| {
+            // The host tells nothing of one that has been off all the time.
+            let known = self.checksums.get(package);
+            sum.is_some() && known.is_some() && sum.as_ref() != known
+        })
     }
 
     fn is_taken_back(&mut self, id: &str) {
@@ -504,7 +506,13 @@ impl UndoHistory {
         };
         let step = Step::new(named, does);
         // Before it is asked for, since the page may look at the server meanwhile.
-        let earlier = self.of(client, |history| history.applying.replace(step.clone()));
+        let earlier = self.of(client, |history| {
+            if history.is_unclear {
+                // What the earlier one did is not known, nor what somebody did by hand.
+                history.forget_applied();
+            }
+            history.applying.replace(step.clone())
+        });
         match apply_as(client, seen, &step.id).await {
             Ok(made) => {
                 self.of(client, |history| {
